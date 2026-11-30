@@ -169,7 +169,9 @@ describe('Smart groups in the mail view', () => {
       addresses: { from: [{ name: '', address: 'bills@power.example' }], to: [], cc: [], replyTo: [] } } as unknown as EmailMessageDetail
     render(<MessageOrganization message={message} />)
     expect(await screen.findByText('Receipts / Billing')).toBeInTheDocument()
-    expect(screen.getByText('80% sure')).toBeInTheDocument()
+    expect(screen.getByText('80%')).toBeInTheDocument()
+    expect(screen.getByLabelText('80% sure')).toBeInTheDocument()
+    expect(screen.queryByText('80% sure')).toBeNull()
 
     // Open Add group popover and tick Family alongside Billing.
     fireEvent.click(screen.getByRole('button', { name: 'Add group' }))
@@ -181,11 +183,16 @@ describe('Smart groups in the mail view', () => {
     popover.unmount()
     expect(await screen.findByText('Family')).toBeInTheDocument()
     expect(await screen.findByText('Set by you')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Reset to automatic' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Sort again' })).toHaveAttribute('title', 'Reset to automatic')
 
     // Remove Billing via its chip × button; Family stays.
     fireEvent.click(screen.getByRole('button', { name: 'Remove Receipts / Billing' }))
     await waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: 'v1:bill' })).toMatchObject({ categoryId: 'family', categoryIds: ['family'], manual: true }))
+
+    // Sort again hands the message back to the classifier: the manual pick is cleared and the button waits for the new decision.
+    fireEvent.click(screen.getByRole('button', { name: 'Sort again' }))
+    await waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: 'v1:bill' })).toMatchObject({ manual: false, source: null }))
+    expect(await screen.findByRole('button', { name: 'Sorting…' })).toBeDisabled()
   })
 
   it('names the most likely group of an ungrouped message for threshold tuning', async () => {

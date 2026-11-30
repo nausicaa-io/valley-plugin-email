@@ -64,20 +64,16 @@ describe('Email sidebar layout', () => {
 
   it('centres every toolbar icon in an equal 26px square and draws keyboard rings inside the button, never after a pointer press', () => {
     const css = rules()
-    const account = css.get('.email-mailbox-controls.compact .email-account-selector')
-    expect(account).toContain('justify-content:center')
-    expect(account).toContain('width:26px')
-    expect(account).toContain('padding:0')
-    expect(account).toContain('flex:0026px')
     expect(css.get('.email-icon-btn')).toMatch(/width:26px;height:26px;/)
     expect(css.get('.email-selector:focus-visible')).toContain('outline-offset:-1px')
-    expect(css.get('.email-mailbox-controls .email-icon-btn:focus-visible')).toContain('outline-offset:-1px')
-    expect(css.get('.email-mailbox-controls [data-focus-source="pointer"]:focus-visible')).toContain('outline:none')
+    expect(css.get('.email-mailbox-controls .email-icon-btn:focus-visible,.email-header-actions .email-icon-btn:focus-visible')).toContain('outline-offset:-1px')
+    expect(css.get('.email-mailbox-controls [data-focus-source="pointer"]:focus-visible,.email-header-actions [data-focus-source="pointer"]:focus-visible')).toContain('outline:none')
   })
 
   it('gives the sidebar mailbox selector room for a long folder name such as Posteingang', () => {
     const selector = rules().get('.email-mailbox-controls.compact .email-selector')
-    expect(selector).toContain('max-width:150px')
+    expect(selector).toContain('max-width:none')
+    expect(selector).toContain('flex:01auto')
   })
 
   it('lets the compose recipient field shrink with a narrow pane instead of overflowing it', () => {

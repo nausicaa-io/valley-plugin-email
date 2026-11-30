@@ -14,7 +14,7 @@ async function setup(count = 1) {
   mock.api.ai.defaults = vi.fn(async () => ({ classification: { provider: 'laya', connectionId: 'local', model: 'english' } }))
   await mock.api.settings.set('grouping', { automatic: true, dailyLimit: 100, categories: { canopy: 'Forest canopy research' } })
   await mergeFolder(emailStoreContext(mock.api.data), 'forest', 'INBOX', Array.from({ length: count }, (_, index) => ({ uid: index + 1, messageId: `<fern-${index}@example.test>`, from: 'fern@example.test', to: 'moss@example.test', subject: `Fern survey ${index}`, date: '2026-01-01T00:00:00.000Z', text: 'Fern survey', snippet: '', flags: [], hasAttachments: false })))
-  const ids = mock.datasets.get('canopy-mail.messages')!.map(row => String(row.id))
+  const ids = (mock.datasets.get('canopy-mail.messages') ?? []).map(row => String(row.id))
   const publish = vi.fn()
   const groups = createSmartGroupsStore(mock.api, () => [{ id: 'forest', address: 'forest@example.test' }])
   const queue = createClassificationQueue(mock.api, groups, publish, async () => {})
@@ -43,6 +43,23 @@ describe('durable classification queue', () => {
     await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: null, confidence: null, bestCategoryId: 'canopy', bestConfidence: 0.3 }))
     await queue.assign(ids[0], 'canopy')
     expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', manual: true, bestCategoryId: null, bestConfidence: null })
+  })
+
+  it('sorts new Inbox mail after a sync even when it was already read, and leaves older or decided mail alone', async () => {
+    const { mock, queue } = await setup(0)
+    mock.api.ai.classify = vi.fn(async () => answer)
+    const recent = new Date(Date.now() - 3600000).toISOString(), old = new Date(Date.now() - 10 * 86400000).toISOString()
+    await mergeFolder(emailStoreContext(mock.api.data), 'forest', 'INBOX', [
+      { uid: 1, messageId: '<read@example.test>', from: 'fern@example.test', to: 'moss@example.test', subject: 'Read on the phone', date: recent, text: 'Fern survey', snippet: '', flags: ['\\Seen'], hasAttachments: false },
+      { uid: 2, messageId: '<old@example.test>', from: 'fern@example.test', to: 'moss@example.test', subject: 'Last week', date: old, text: 'Fern survey', snippet: '', flags: [], hasAttachments: false }
+    ])
+    const rows = mock.datasets.get('canopy-mail.messages')!
+    const read = String(rows.find(row => row.subject === 'Read on the phone')!.id), last = String(rows.find(row => row.subject === 'Last week')!.id)
+    await queue.enqueueRecent('forest')
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: read })).toMatchObject({ categoryId: 'canopy', manual: false }))
+    expect(await mock.api.data.dataset('assignments').get({ id: last })).toBeFalsy()
+    await queue.enqueueRecent('forest')
+    expect(mock.api.ai.classify).toHaveBeenCalledOnce()
   })
 
   it('caps 2000 explicit automatic candidates at 100 and deduplicates repeated arrivals', async () => {

@@ -236,7 +236,7 @@ export function createClassificationQueue(
     for (let offset = 0; offset < selected.length; offset += 100) {
       // A message whose body download was deferred (F2) is sorted by its headers and the text it has; one that could not be
       // downloaded at all has no sender and stays unsorted.
-      const page = await messages.query({ where: { id: { in: selected.slice(offset, offset + 100) }, or: [{ complete: true }, { from: { gt: '' } }], ...(automatic ? { isSpam: false, exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { unread: true, folder: 'INBOX', spam: false } } } : {}) }, select: ['id', 'accountId', 'contentRevision'], limit: 100 })
+      const page = await messages.query({ where: { id: { in: selected.slice(offset, offset + 100) }, or: [{ complete: true }, { from: { gt: '' } }], ...(automatic ? { isSpam: false, exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { folder: 'INBOX', excluded: false, spam: false } } } : {}) }, select: ['id', 'accountId', 'contentRevision'], limit: 100 })
       const manual = await assignments.query({ where: { id: { in: page.rows.map(row => String(row.id)) }, manual: true }, select: ['id'], limit: 100 })
       const candidates: DatasetRecord[] = []
       for (const message of page.rows) {
@@ -332,6 +332,22 @@ export function createClassificationQueue(
     await enqueue(eligible.map((item) => item.id), false)
     void pump()
     return eligible.length
+  }
+  // New mail is sorted once it is in the Inbox, read or not (also when another device opened it first): every recent ungrouped
+  // Inbox message without a decision joins the automatic queue after each Inbox sync; settled ones keep their job id and are skipped.
+  const enqueueRecent = async (accountId: string, days = 3): Promise<void> => {
+    if (disposed) return
+    await smartGroups.ready
+    if (!smartGroups.get().enabled) return
+    const page = await messages.query({
+      where: { accountId, isSpam: false, categoryId: { isNull: true }, sortDate: { gte: new Date(Date.now() - days * 86400000).toISOString() } },
+      select: ['id'], orderBy: [{ field: 'sortDate', direction: 'desc' }], limit: 100
+    })
+    const ids = page.rows.map(row => String(row.id))
+    if (!ids.length) return
+    const decided = await assignments.query({ where: { id: { in: ids } }, select: ['id'], limit: 100 })
+    const open = ids.filter(id => !decided.rows.some(row => row.id === id))
+    if (open.length) await enqueue(open, true)
   }
   const assignCategories = (id: string, categoryIds: string[], manual = true) => serialize(async () => {
     const current = await assignments.read({ id })
@@ -434,7 +450,7 @@ export function createClassificationQueue(
   watchGroups()
   const offGroups = smartGroups.subscribe(watchGroups)
   return {
-    enqueue, enqueueAccount, assign, assignCategories,
+    enqueue, enqueueRecent, enqueueAccount, assign, assignCategories,
     reset: async (id: string) => { await assign(id, null, false); const stale = await jobs.query({ where: { messageId: id, status: { notIn: ['running', 'queued'] } }, limit: 1000 }); if (stale.rows.length) await jobs.updateMany(stale.rows.map(row => ({ key: { id: String(row.id) }, values: { status: 'queued', error: null } }))); await enqueue([id]); void pump() },
     retry: () => { paused = undefined; error = undefined; stopped = false; if (timer) clearTimeout(timer); void pump() },
     cancel: async () => {

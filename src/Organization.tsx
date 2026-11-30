@@ -3,7 +3,7 @@ import { paletteCssValue } from '@valley/plugin-sdk/palette'
 import { React, api } from './runtime'
 import { useEmail } from './hooks'
 import { uiText } from './localization'
-import { Plus, X } from './icons'
+import { Plus, Reload, X } from './icons'
 import { EmailGroupIcon } from './emailIcons'
 import { findGroupPath, flattenGroups, groupDisplayColor, groupDisplayIcon, groupFilter, MAX_GROUPS_PER_MESSAGE, normalizeCategoryIds, type SmartGroup, type SmartGroupsConfig } from './smartGroups'
 import type { EmailMessageDetail } from './mailTypes'
@@ -107,15 +107,25 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
     source: string | null
     bestCategoryId: string | null
     bestConfidence: number | null
+    revision: number
   }>({
     categoryIds: normalizeCategoryIds(message.categoryIds, message.categoryId),
     manual: false,
     confidence: null,
     source: null,
     bestCategoryId: null,
-    bestConfidence: null
+    bestConfidence: null,
+    revision: 0
   })
   const [error, setError] = React.useState('')
+  // Sorting again clears the decision (one revision) and the classifier writes the new one (the next): the button spins until then.
+  const [sortingFrom, setSortingFrom] = React.useState<number | null>(null)
+  React.useEffect(() => {
+    if (sortingFrom === null) return
+    if (assignment.revision >= sortingFrom + 2 || (assignment.revision > sortingFrom && assignment.source !== null)) { setSortingFrom(null); return }
+    const timer = setTimeout(() => setSortingFrom(null), 60_000)
+    return () => clearTimeout(timer)
+  }, [sortingFrom, assignment.revision, assignment.source])
   React.useEffect(() => {
     let active = true
     const read = () => {
@@ -127,7 +137,8 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
           confidence: typeof row?.confidence === 'number' ? row.confidence : null,
           source: typeof row?.source === 'string' ? row.source : null,
           bestCategoryId: typeof row?.bestCategoryId === 'string' ? row.bestCategoryId : null,
-          bestConfidence: typeof row?.bestConfidence === 'number' ? row.bestConfidence : null
+          bestConfidence: typeof row?.bestConfidence === 'number' ? row.bestConfidence : null,
+          revision: Number(row?.revision ?? 0)
         })
       })
     }
@@ -145,8 +156,13 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   const leaf = primary?.path[primary.path.length - 1]
   const known = assignedPaths.length > 0
   const allowMulti = config.multiGroup !== false
+  // How the decision was made sits inside the first tag: the classifier's certainty as a percentage, otherwise its origin.
+  const percent = assignment.confidence !== null ? Math.round(assignment.confidence * 100) : null
   const basis = !known ? '' : assignment.manual ? uiText('email.smartGroups.byYou') : assignment.source === 'rule' ? uiText('email.smartGroups.byAlways')
-    : assignment.confidence !== null ? uiText('email.smartGroups.sureBasis', { percent: Math.round(assignment.confidence * 100) }) : ''
+    : percent !== null ? uiText('email.smartGroups.sureBasis', { percent }) : ''
+  const basisShort = !known || assignment.manual || assignment.source === 'rule' || percent === null ? '' : `${percent}%`
+  const sorting = sortingFrom !== null
+  const sortAgain = () => { setSortingFrom(assignment.revision); setError(''); void store.resetCategory(message.id).catch((reason) => { setSortingFrom(null); setError(String(reason)) }) }
   // An ungrouped automatic result names its most likely group below the threshold, so the threshold can be tuned.
   const closest = known || assignment.manual || !assignment.bestCategoryId || assignment.bestConfidence === null ? undefined : findGroupPath(groups, assignment.bestCategoryId)
   const hint = closest ? uiText('email.smartGroups.closest', { name: closest.map((group) => group.name).join(' / '), percent: Math.round(assignment.bestConfidence! * 100) }) : ''
@@ -171,7 +187,7 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   return <div className="email-message-organization">
     {groups.length > 0 && allowMulti && (
       <>
-        {assignedPaths.map(({ id, path }) => {
+        {assignedPaths.map(({ id, path }, index) => {
           const item = path[path.length - 1]
           const label = path.map((group) => group.name || '…').join(' / ')
           const color = groupDisplayColor(item)
@@ -180,9 +196,11 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
               key={id}
               className="email-org-chip"
               style={{ '--email-tag-color': paletteCssValue(color) } as CSSProperties}
+              title={index === 0 && basis ? `${label} · ${basis}` : label}
             >
               <EmailGroupIcon icon={groupDisplayIcon(item)} className="email-org-icon" />
               <span className="email-org-chip-label">{label}</span>
+              {index === 0 && basisShort && <span className="email-org-chip-basis" aria-label={basis}>{basisShort}</span>}
               <button
                 type="button"
                 className="email-org-chip-remove"
@@ -219,8 +237,12 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
         </div>
       </>
     )}
-    {(basis || hint) && <span className="email-category-basis">{basis || hint}</span>}
-    {assignment.manual && <button type="button" onClick={() => run(store.resetCategory(message.id))}>{uiText('email.resetAutomatic')}</button>}
+    {!allowMulti && basis && <span className="email-category-basis">{basis}</span>}
+    {allowMulti && known && !basisShort && basis && <span className="email-category-basis">{basis}</span>}
+    {hint && <span className="email-category-basis">{hint}</span>}
+    {groups.length > 0 && <button type="button" className="email-org-sort" aria-busy={sorting} disabled={sorting}
+      title={uiText(assignment.manual ? 'email.resetAutomatic' : 'email.smartGroups.sortAgainHint')}
+      onClick={sortAgain}><Reload /><span>{uiText(sorting ? 'email.smartGroups.sorting' : 'email.smartGroups.sortAgain')}</span></button>}
     {error && <span role="alert">{error}</span>}
   </div>
 }

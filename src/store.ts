@@ -244,6 +244,7 @@ function createStore(api: ValleyPluginApi): EmailStore {
   const offSync = mail.onSync((event) => {
     if (event.status === 'done') syncController.noteSynced(event.accountId, event.folder)
     if (event.status === 'done' && event.arrived?.length) void classification.enqueue(event.arrived, true).catch(report)
+    if (event.status === 'done' && event.folder.toUpperCase() === 'INBOX') void classification.enqueueRecent(event.accountId).catch(report)
     if (activeAccountIds().includes(event.accountId) && event.status === 'done') {
       messagesController.invalidateMessages()
       const refresh = loadMessages()

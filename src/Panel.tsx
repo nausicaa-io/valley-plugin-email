@@ -75,21 +75,20 @@ const DraftEntry: React.FC<{ draft: ComposeDraft }> = ({ draft }) => {
   </div>
 }
 
-// Row pitch in the list: the row's fixed height and its 1px separator; a row with tags adds a 26px tag row.
+// Estimated row pitch in the list before a row is measured: its height and its 1px separator; a row with tags adds a 26px tag
+// line. Tags wrap onto further lines, so every rendered row is measured and the measured pitch replaces the estimate.
 const CARD_PITCH = 97
 const TAGGED_CARD_PITCH = 123
 
 /** The tags a message card shows under its preview: its smart groups (with icons and colours), flagged and attachments. */
-function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): { key: string; label: string; icon?: React.ReactElement; primary?: boolean; color?: string }[] {
+function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): { key: string; label: string; icon?: React.ReactElement; primary?: boolean; color?: string; tone?: string }[] {
   const accountGroups = config.enabled ? config.accounts[message.accountId]?.groups ?? [] : []
   const ids = config.enabled ? normalizeCategoryIds(message.categoryIds, message.categoryId) : []
   const matched = ids
     .map((id) => ({ id, path: findGroupPath(accountGroups, id) }))
     .filter((entry): entry is { id: string; path: SmartGroup[] } => Boolean(entry.path?.length))
-  const visible = matched.slice(0, 2)
-  const overflow = matched.length - visible.length
   return [
-    ...visible.map(({ id, path }) => {
+    ...matched.map(({ id, path }) => {
       const leaf = path[path.length - 1]
       return {
         key: `group:${id}`,
@@ -99,8 +98,7 @@ function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): {
         color: groupDisplayColor(leaf)
       }
     }),
-    ...(overflow > 0 ? [{ key: 'group-more', label: `+${overflow}` }] : []),
-    ...(message.flags.includes('\\Flagged') ? [{ key: 'flagged', label: uiText('auto.f8db8a172be6'), icon: <Flag filled /> }] : []),
+    ...(message.flags.includes('\\Flagged') ? [{ key: 'flagged', tone: 'flagged', label: uiText('auto.f8db8a172be6'), icon: <Flag filled /> }] : []),
     ...(message.hasAttachments ? [{ key: 'attachments', label: uiText('email.attachments'), icon: <Paperclip /> }] : [])
   ]
 }
@@ -202,7 +200,7 @@ export const FolderPopover: React.FC<{ close(): void }> = ({ close }) => {
   </div>
 }
 
-export const MailboxControls: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+export const MailboxControls: React.FC<{ compact?: boolean; title?: string }> = ({ compact = false, title }) => {
   const { store, snap } = useEmail()
   const [expanded, setExpanded] = React.useState<'accounts' | 'folders' | 'filters' | null>(null)
   const panelId = React.useId()
@@ -228,21 +226,28 @@ export const MailboxControls: React.FC<{ compact?: boolean }> = ({ compact = fal
       else delete button.dataset.focusSource
     }
   }
-  return <><div ref={bar} className={`email-mailbox-controls${compact ? ' compact' : ''}`} onPointerDownCapture={() => focusSource('pointer')} onKeyDownCapture={() => focusSource('keyboard')}
-    onKeyDown={event => { if (event.key === 'Escape' && expanded) { event.preventDefault(); event.stopPropagation(); close() } }}>
-    <button className="email-selector email-account-selector" disabled={!account} title={accountLabel || uiText('auto.73e3e6e8e067')}
+  const barEvents = {
+    onPointerDownCapture: () => focusSource('pointer'), onKeyDownCapture: () => focusSource('keyboard'),
+    onKeyDown: (event: React.KeyboardEvent) => { if (event.key === 'Escape' && expanded) { event.preventDefault(); event.stopPropagation(); close() } }
+  }
+  // With a single account the sidebar has nothing to pick, so only the mailbox selector remains.
+  const accountSelector = !compact || snap.accounts.length > 1
+    ? <button className="email-selector email-account-selector" disabled={!account} title={accountLabel || uiText('auto.73e3e6e8e067')}
       aria-label={uiText('auto.73e3e6e8e067')} aria-expanded={expanded === 'accounts'} aria-controls={panelId} onClick={(event) => {
         toggle('accounts', event.currentTarget)
       }}>{account ? <AccountIcon account={account} /> : <Mail />}<span>{accountLabel}</span><ChevronDown /></button>
-    <button className="email-selector" disabled={!account} title={label} aria-label={uiText('email.mailboxes')} aria-expanded={expanded === 'folders'} aria-controls={panelId} onClick={(event) => {
-      toggle('folders', event.currentTarget)
-    }}>{group ? <EmailGroupIcon icon={groupDisplayIcon(group[group.length - 1])} color={groupDisplayColor(group[group.length - 1])} /> : snap.view === 'folder' && mailbox ? <FolderIcon mailbox={mailbox} /> : snap.view === 'unread' ? <EyeOff /> : snap.view === 'flagged' ? <Flag /> : <Mail />}<span>{label}</span><ChevronDown /></button>
+    : null
+  const folderSelector = <button className="email-selector email-folder-selector" disabled={!account} title={label} aria-label={uiText('email.mailboxes')} aria-expanded={expanded === 'folders'} aria-controls={panelId} onClick={(event) => {
+    toggle('folders', event.currentTarget)
+  }}>{group ? <EmailGroupIcon icon={groupDisplayIcon(group[group.length - 1])} color={groupDisplayColor(group[group.length - 1])} /> : snap.view === 'folder' && mailbox ? <FolderIcon mailbox={mailbox} /> : snap.view === 'unread' ? <EyeOff /> : snap.view === 'flagged' ? <Flag /> : <Mail />}<span>{label}</span><ChevronDown /></button>
+  const actions = <>
     <button className="email-icon-btn" title={uiText('email.filters')} aria-label={uiText('email.filters')} aria-expanded={expanded === 'filters'} aria-controls={panelId} onClick={event => toggle('filters', event.currentTarget)}><Filter /></button>
     <button className="email-icon-btn email-reload" title={uiText(snap.syncing ? 'email.reloading' : 'email.reload')} aria-label={uiText('email.reload')} aria-busy={snap.syncing} disabled={!account || snap.syncing} onClick={() => { void store.sync() }}><Reload /></button>
     <button className="email-icon-btn email-compose-action" title={uiText('auto.47da6f0838f0')} aria-label={uiText('auto.47da6f0838f0')} disabled={!account} onClick={() => {
       void store.startCompose().then(revealEmailTab)
     }}><Plus /></button>
-  </div>{expanded && <section id={panelId} className="email-inline-options" aria-label={uiText(expanded === 'accounts' ? 'auto.225300411395' : expanded === 'filters' ? 'email.filters' : 'email.mailboxes')}
+  </>
+  const options = expanded && <section id={panelId} className="email-inline-options" aria-label={uiText(expanded === 'accounts' ? 'auto.225300411395' : expanded === 'filters' ? 'email.filters' : 'email.mailboxes')}
     onPointerDownCapture={() => focusSource('pointer')} onKeyDownCapture={() => focusSource('keyboard')}
     onKeyDown={event => {
       if (event.key === 'Escape') { event.stopPropagation(); close(); return }
@@ -255,7 +260,14 @@ export const MailboxControls: React.FC<{ compact?: boolean }> = ({ compact = fal
       options[next].focus()
     }}>
     {expanded === 'accounts' ? <AccountPopover /> : expanded === 'filters' ? <EmailFilterControls /> : <FolderPopover close={close} />}
-  </section>}<ClassificationStatus /></>
+  </section>
+  // The sidebar: the title row carries the actions like every panel header, the row below names where the list comes from.
+  if (compact) return <><div ref={bar} className="email-panel-toolbar" {...barEvents}>
+    <div className="panel-header email-panel-header"><span className="panel-title">{title}</span><div className="email-header-actions">{actions}</div></div>
+    <div className="email-mailbox-controls compact">{accountSelector}{folderSelector}</div>
+    {options}
+  </div><ClassificationStatus /></>
+  return <><div ref={bar} className="email-mailbox-controls" {...barEvents}>{accountSelector}{folderSelector}{actions}</div>{options}<ClassificationStatus /></>
 }
 
 export const Panel: React.FC = () => {
@@ -287,12 +299,29 @@ export const Panel: React.FC = () => {
   const draft = showsDraft(snap) ? snap.compose : null
   const config = useSmartGroups()
   const tags = React.useMemo(() => snap.messages.map((message) => messageTags(message, config)), [snap.messages, config])
+  // Measured pitch of each rendered card by message id: wrapped tag lines make cards taller than the estimate.
+  const [heights, setHeights] = React.useState<Record<string, number>>({})
+  React.useLayoutEffect(() => {
+    const element = list.current
+    const view = element?.ownerDocument.defaultView
+    if (!element || !view) return
+    const slots = (): HTMLElement[] => [...element.querySelectorAll<HTMLElement>('.email-message-slot')]
+    const measure = (): void => {
+      const next: Record<string, number> = {}
+      for (const slot of slots()) if (slot.offsetHeight && slot.dataset.messageId) next[slot.dataset.messageId] = slot.offsetHeight
+      setHeights(current => Object.entries(next).some(([id, height]) => current[id] !== height) ? { ...current, ...next } : current)
+    }
+    measure()
+    const observer = typeof view.ResizeObserver === 'function' ? new view.ResizeObserver(measure) : null
+    for (const slot of slots()) observer?.observe(slot)
+    return () => observer?.disconnect()
+  })
   // Each card's top within the list; the draft entry sits above the first message card.
   const tops = React.useMemo(() => {
     const result = [draft ? CARD_PITCH : 0]
-    for (const entry of tags) result.push(result[result.length - 1] + (entry.length ? TAGGED_CARD_PITCH : CARD_PITCH))
+    snap.messages.forEach((message, index) => result.push(result[result.length - 1] + (heights[message.id] ?? (tags[index].length ? TAGGED_CARD_PITCH : CARD_PITCH))))
     return result
-  }, [tags, draft])
+  }, [snap.messages, tags, draft, heights])
   const firstVisible = tops.findIndex((top, index) => index < snap.messages.length && tops[index + 1] > viewport.top)
   const first = Math.max(0, (firstVisible < 0 ? snap.messages.length : firstVisible) - 5)
   let last = first
@@ -303,9 +332,9 @@ export const Panel: React.FC = () => {
   const accountSelection = JSON.stringify(snap.selectedAccountIds.length ? snap.selectedAccountIds : snap.accounts.map((candidate) => candidate.id))
   React.useEffect(() => { void store.syncIfStale() }, [store, accountSelection, snap.view, snap.selectedFolder])
   return <div className="email-panel">
-    <div className="panel-header"><span className="panel-title">{uiText('auto.84add5b29527')}</span></div>
-    {!snap.loading && <div className="email-panel-toolbar">
-      {account ? <MailboxControls compact /> : <button className="email-add-account" onClick={() => api.workspace.openOwnSettings()}><Plus />{uiText('auto.98b0ed858ae4')}</button>}
+    {!snap.loading && account ? <MailboxControls compact title={uiText('auto.84add5b29527')} /> : <div className="email-panel-toolbar">
+      <div className="panel-header email-panel-header"><span className="panel-title">{uiText('auto.84add5b29527')}</span></div>
+      {!snap.loading && <button className="email-add-account" onClick={() => api.workspace.openOwnSettings()}><Plus />{uiText('auto.98b0ed858ae4')}</button>}
     </div>}
     <div ref={body} className="panel-body email-panel-body">
       <ErrorNotice onRetry={() => { void store.retry() }} />
@@ -325,7 +354,7 @@ export const Panel: React.FC = () => {
             const person = (fromOwn ? message.addresses.to : message.addresses.from)[0]
             const sender = person ? contactName(person, snap.contacts) : message.from || message.to
             const selected = snap.selectedMessage && messageKey(snap.selectedMessage) === messageKey(message)
-            return <SwipeRow key={message.id} message={message} className={selected ? 'active' : ''} onOpen={(event) => {
+            return <div key={message.id} className="email-message-slot" data-message-id={message.id}><SwipeRow message={message} className={selected ? 'active' : ''} onOpen={(event) => {
               if (opensInNewTab(event)) {
                 emailTabs()?.openNew({ accountIds: [...snap.selectedAccountIds], view: snap.view, folder: snap.selectedFolder, query: snap.query, message: { accountId: message.accountId, folder: message.folder, uid: message.uid } }, message.subject || undefined)
                 if (!message.flags.includes('\\Seen')) void store.act(message, 'mark-read', { wait: true })
@@ -342,12 +371,12 @@ export const Panel: React.FC = () => {
                     <time title={formatEmailTimestamp(message.date, dateFormat, timeFormat, api.ui.language(), true)}>{formatEmailListDate(message.date, dateFormat, api.ui.language())}</time></div>
                   <div className="email-message-subject">{message.subject || uiText('email.noSubject')}</div>
                   <div className="email-message-snippet">{message.snippet}</div>
-                  {messageTagList.length > 0 && <div className="email-message-tags">{messageTagList.map((tag) => <span key={tag.key} className={`email-tag${tag.primary ? ' primary' : ''}${tag.color ? ' colored' : ''}`} style={tag.color ? { background: paletteCssAlpha(tag.color, 16), color: paletteCssValue(tag.color), borderColor: paletteCssAlpha(tag.color, 32) } : undefined} title={tag.label}>
+                  {messageTagList.length > 0 && <div className="email-message-tags">{messageTagList.map((tag) => <span key={tag.key} className={`email-tag${tag.primary ? ' primary' : ''}${tag.color ? ' colored' : ''}${tag.tone ? ` ${tag.tone}` : ''}`} style={tag.color ? { background: paletteCssAlpha(tag.color, 18), color: paletteCssValue(tag.color) } : undefined} title={tag.label}>
                     {tag.icon}<span>{tag.label}</span>
                   </span>)}</div>}
                 </div>
               </div>
-            </SwipeRow>
+            </SwipeRow></div>
           })}
           {last < snap.messages.length && <div aria-hidden="true" style={{ height: tops[snap.messages.length] - tops[last] }} />}
           {snap.cursor && <button className="email-load-more" disabled={snap.loadingMessages} onClick={() => { void store.loadMore() }}>{uiText('email.loadMore')}</button>}
