@@ -6,3 +6,32 @@
 - MIME parsing compacts each line before decoder calls and yields within a single message. Preserve byte/nesting limits and the host CPU guard; verify synthetic large MIME in a disposable guest when changing the pinned parser or scheduling hook. Initial automatic sync waits until registration settles and runs in a later turn.
 - The message list keeps full-width rows divided by straight lines, never boxed cards; rows show the round avatar, sender, unread dot, list date (Today, Yesterday, 2–3 days ago, otherwise the date only), subject, two-line preview and tags (smart group, VIP, flagged, attachments). Search, status and rows scroll together in the sidebar body; keep the virtualization pitches in `Panel.tsx` equal to the row CSS heights plus the separator.
 - The HTML body is a host widget drawn above the plugin frame and covers anything under it, including a macOS overlay scrollbar. The reader keeps a classic scrollbar gutter so one scrollbar stays visible beside the header and the body; host widgets inside flex rows need a definite width or they collapse to nothing.
+
+## Decisions
+
+### Layout
+
+- The left sidebar holds account/mailbox selection, Reload, compose and the one message list. The main header shows the current subject centred between navigation and the reader's message actions, truncating long subjects without overlapping controls; when the action row has to wrap below it, the subject stays readable.
+- Account selection defaults to all accounts and can be narrowed to a subset. Multi-account fixes verify `accountIds` through the real driver validation schema and cache query, combined results and narrowing included; renderer mocks and direct query-function tests cannot prove the live request keeps the selection.
+- Reload fetches incoming mail for the selected accounts through the Email driver, shows a busy state and keeps the open message; it never reloads the application or only rereads cached mail.
+- The empty reader is compact and unframed: a neutral mail glyph and one restrained message-list action, never an onboarding card or primary-colour call to action.
+- Contact matching goes through optional declared interop, never another plugin's files.
+- Classification uses the shared classification API of Valley's Artificial Intelligence settings (providers such as Jev and Laya live there, not in separate plugins); classification credentials and execution stay out of Email.
+
+### Reader
+
+- The header follows a mail-client layout: round avatar, bold sender name with the full date (never Today/Yesterday) at the top right, the subject below, then always-visible From:/To:/Cc: rows (no Message details disclosure) and the category picker. No VIP star in the header (VIP is in the message menu) and no mailbox/account context line. Reply-To appears only in Email Properties. Sender identity stays secondary, and long or multiple addresses wrap instead of truncating.
+- Actions group Reply, Reply All and Forward first, a single Flag toggle (no dropdown) second, and Junk/Trash last, with dividers between groups. Trash always asks in a Cancel/Move to Trash modal. HTML/plain-text switching is in the host three-dot menu; no notification or mute controls.
+- HTML renders sanitized in an isolated, script-free frame with a plain-text fallback. HTML content and remote images are per-account settings, both on by default; reader and preview use the message's own account settings.
+- The HTML body expands to its complete content height without an internal scrollbar. Wheel and trackpad input over it, links and images included, scrolls the whole email in both directions up to its header.
+- HTML sizing starts when the document is parsed, without waiting for remote images or tracking requests. Verify long content, delayed images and narrow panes in Chromium, including access to the message footer.
+- A leftward swipe reveals Read/Unread; on a read message the action is labeled Unread.
+
+### Properties
+
+- Address display names are shown apart from email addresses, Read/Flagged switches sit at the right edge, and there is no internal Account ID row.
+- The first tab is always a read-only general overview: account addresses, mailbox context and cached-mail count. A separate Message tab appears only while a message is selected; never replace the overview with message details or show mailbox-editing controls there.
+
+### Verification
+
+- UI fixes verify the sandboxed account/folder popovers, the themed loading animation, full message height and remote images with the account's image preference respected; deploy the rebuilt package to the development realm when asked.
