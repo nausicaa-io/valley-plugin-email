@@ -1,7 +1,7 @@
 import { DEFAULT_THRESHOLD, type SmartGroup } from './smartGroups'
 
 type Translate = (key: string) => string
-interface Preset { id: string; key: string; icon: string; color: string; children?: Preset[]; /** Part of the set a new account starts with. */ starter?: boolean; clearOnReply?: true; /** A label set: its children carry the sentences. */ set?: boolean }
+interface Preset { id: string; key: string; icon: string; color: string; children?: Preset[]; /** Part of the set a new account starts with. */ starter?: boolean; clearOnReply?: true; hideInList?: true; /** A label set: its children carry the sentences. */ set?: boolean }
 
 const p = (id: string, key: string, icon: string, color: string, extra: Partial<Preset> = {}): Preset => ({ id, key, icon, color: `palette:${color}`, ...extra })
 
@@ -102,7 +102,7 @@ const LABELS: Preset[] = [
   p('label-priority', 'labelPriority', 'alert-circle', 'red', { set: true, children: [
     p('label-priority-urgent', 'urgent', 'alert-circle', 'red'),
     p('label-priority-important', 'important', 'star', 'amber'),
-    p('label-priority-low', 'lowPriority', 'arrow-down', 'gray')
+    p('label-priority-low', 'lowPriority', 'arrow-down', 'gray', { hideInList: true })
   ] }),
   p('label-todo', 'labelTodo', 'check-circle', 'green', { set: true, children: [
     p('label-todo-pay', 'toPay', 'banknote', 'green'),
@@ -119,7 +119,7 @@ const LABELS: Preset[] = [
   p('label-reading', 'labelReading', 'book-open', 'muted-blue', { set: true, children: [
     p('label-reading-fyi', 'fyi', 'info', 'muted-blue'),
     p('label-reading-later', 'readLater', 'book-open', 'mint'),
-    p('label-reading-automated', 'automated', 'bot', 'gray')
+    p('label-reading-automated', 'automated', 'bot', 'gray', { hideInList: true })
   ] })
 ]
 
@@ -132,7 +132,8 @@ const build = (t: Translate, preset: Preset): SmartGroup => ({
   children: (preset.children ?? []).map((child) => build(t, child)),
   icon: preset.icon,
   color: preset.color,
-  ...(preset.clearOnReply ? { clearOnReply: true as const } : {})
+  ...(preset.clearOnReply ? { clearOnReply: true as const } : {}),
+  ...(preset.hideInList ? { hideInList: true as const } : {})
 })
 
 /** Every ready-made group; names and sorting sentences come from the active catalog. */

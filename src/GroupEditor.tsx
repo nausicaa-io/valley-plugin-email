@@ -120,8 +120,12 @@ const GroupDetails: React.FC<{ entry: SmartGroupEntry; context: EditorContext; f
             options={[{ value: '', label: uiText('email.smartGroups.topLevel') }, ...parents.map((candidate) => ({ value: candidate.group.id, label: candidate.path.map((part) => part || '…').join(' / '), color: groupDisplayColor(candidate.group) }))]} />
         </Field>}
       </div>
-      {labels && !labelSet && <div className="email-group-toggle"><span>{uiText('email.smartGroups.clearOnReply')}</span>
-        <Toggle key={`reply:${group.id}`} label={uiText('email.smartGroups.clearOnReply')} checked={group.clearOnReply === true} onChange={(on) => patch({ clearOnReply: on ? true : undefined })} /></div>}
+      {labels && !labelSet && <>
+        <div className="email-group-toggle"><span>{uiText('email.smartGroups.clearOnReply')}</span>
+          <Toggle key={`reply:${group.id}`} label={uiText('email.smartGroups.clearOnReply')} checked={group.clearOnReply === true} onChange={(on) => patch({ clearOnReply: on ? true : undefined })} /></div>
+        <div className="email-group-toggle"><span>{uiText('email.smartGroups.showInList')}</span>
+          <Toggle key={`list:${group.id}`} label={uiText('email.smartGroups.showInList')} checked={!group.hideInList} onChange={(on) => patch({ hideInList: on ? undefined : true })} /></div>
+      </>}
       <div className="email-group-foot">
         <Button size="small" variant="ghost" onClick={() => context.remove(group)}>{uiText('email.smartGroups.remove')}</Button>
         <span className="email-group-foot-space" />

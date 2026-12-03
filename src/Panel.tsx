@@ -89,7 +89,7 @@ function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): {
     .map((id) => ({ id, path: findGroupPath(accountGroups, id) }))
     .filter((entry): entry is { id: string; path: SmartGroup[] } => Boolean(entry.path?.length))
   const labelIds = config.enabled && config.labels ? normalizeLabelIds(message.labelIds) : []
-  const labels = labelIds.length ? assignableLabels(config.accounts[message.accountId]?.labels ?? []).filter((label) => labelIds.includes(label.id)) : []
+  const labels = labelIds.length ? assignableLabels(config.accounts[message.accountId]?.labels ?? []).filter((label) => !label.hideInList && labelIds.includes(label.id)) : []
   return [
     ...matched.map(({ id, path }) => {
       const leaf = path[path.length - 1]

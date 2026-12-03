@@ -161,6 +161,12 @@ describe('Smart groups settings', () => {
     expect(clears).toBeChecked()
     fireEvent.click(clears)
     await waitFor(async () => expect((await file(mock)).accounts.forest.labels[0].children[0].clearOnReply).toBeUndefined())
+    // Low priority filters, but stays out of the rows until it is switched on.
+    fireEvent.click(within(labels).getByRole('button', { name: 'Edit Low priority' }))
+    const inList = within(labels).getByRole('switch', { name: 'Show in the mail list' })
+    expect(inList).not.toBeChecked()
+    fireEvent.click(inList)
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[1].children[2].hideInList).toBeUndefined())
     expect((await groupsOf())).toHaveLength(17)
 
     // Allow multiple groups toggle defaults on and persists changes.
@@ -260,7 +266,7 @@ describe('Smart groups in the mail view', () => {
     const label = (id: string, name: string, color: string, extra = {}) => ({ id, name, decision: name, threshold: 60, rules: [], children: [], icon: 'tag', color, ...extra })
     await mock.api.data.files.writeTextGuarded(SMART_GROUPS_FILE, JSON.stringify({ ...seeded, labels: true, accounts: { wetland: { groups: [], labels: [] }, forest: { ...seeded.accounts.forest, labels: [
       { ...label('reply', 'Reply', 'palette:blue'), children: [label('needs', 'Needs reply', 'palette:blue', { clearOnReply: true }), label('waiting', 'Waiting', 'palette:gray')] },
-      { ...label('priority', 'Priority', 'palette:red'), children: [label('urgent', 'Urgent', 'palette:red'), label('low', 'Low', 'palette:gray')] }
+      { ...label('priority', 'Priority', 'palette:red'), children: [label('urgent', 'Urgent', 'palette:red'), label('low', 'Low', 'palette:gray', { hideInList: true })] }
     ] } } }), null)
     await mergeFolder(emailStoreContext(mock.api.data), 'forest', 'INBOX', [1, 2].map(uid => ({ uid, messageId: `<l-${uid}@example.test>`, from: 'asks@power.example', to: 'forest@example.test', subject: `Question ${uid}`, date: '2026-01-01T00:00:00.000Z', text: 'Body', snippet: '', flags: [], hasAttachments: false })))
     const [first, second] = (await mock.api.data.dataset('messages').query({})).rows.map(row => String(row.id))
@@ -268,15 +274,20 @@ describe('Smart groups in the mail view', () => {
     const store = getStore(mock.api)
     await store.whenReady; await store.smartGroups.ready
     await store.assignLabels(first, ['needs', 'urgent'])
-    await store.assignLabels(second, ['needs'])
-    render(<Panel />)
-    const needs = await screen.findByRole('button', { name: /Needs reply/ })
+    await store.assignLabels(second, ['needs', 'low'])
+    mock.mail.queryMessages = vi.fn(async (input) => ({ ok: true, data: await queryMessages(emailStoreContext(mock.api.data), input) }))
+    await store.selectFolder('INBOX')
+    const list = render(<Panel />)
+    // The rows carry the labels except the ones kept out of the list; the label bar still offers those.
+    await waitFor(() => expect([...list.container.querySelectorAll('.email-tag.pill')].map(tag => tag.textContent).sort()).toEqual(['Needs reply', 'Needs reply', 'Urgent']))
+    const bar = within(await screen.findByRole('group', { name: 'Filter by label' }))
+    await waitFor(() => expect(bar.getByRole('button', { name: /^Low/ })).toHaveTextContent('Low1'))
+    const needs = await bar.findByRole('button', { name: /Needs reply/ })
     await waitFor(() => expect(needs).toHaveTextContent('Needs reply2'))
-    expect(screen.getByRole('button', { name: /Urgent/ })).toHaveTextContent('Urgent1')
-    expect(screen.queryByRole('button', { name: /^Low/ })).toBeNull()
+    expect(bar.getByRole('button', { name: /Urgent/ })).toHaveTextContent('Urgent1')
     fireEvent.click(needs)
     await waitFor(() => expect(mock.mail.queryMessages).toHaveBeenLastCalledWith(expect.objectContaining({ filters: { labels: [['needs']] } })))
-    fireEvent.click(screen.getByRole('button', { name: /Urgent/ }))
+    fireEvent.click(bar.getByRole('button', { name: /Urgent/ }))
     await waitFor(() => expect(mock.mail.queryMessages).toHaveBeenLastCalledWith(expect.objectContaining({ filters: { labels: [['needs'], ['urgent']] } })))
     expect((await queryMessages(emailStoreContext(mock.api.data), { accountId: 'forest', view: 'folder', folder: 'INBOX', filters: { labels: [['needs'], ['urgent']] } })).messages.map(message => [message.id, message.labelIds])).toEqual([[first, ['needs', 'urgent']]])
     expect((await queryMessages(emailStoreContext(mock.api.data), { accountId: 'forest', view: 'folder', folder: 'INBOX', filters: { labels: [['needs', 'waiting']] } })).messages).toHaveLength(2)

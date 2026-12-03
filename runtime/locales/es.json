@@ -637,5 +637,6 @@
   "email.smartGroups.tagMenu": "Opciones de {{name}}",
   "email.smartGroups.sendersOne": "1 remitente",
   "email.smartGroups.showEmpty": "Mostrar {{count}} grupos vacíos",
-  "email.smartGroups.hideEmpty": "Ocultar grupos vacíos"
+  "email.smartGroups.hideEmpty": "Ocultar grupos vacíos",
+  "email.smartGroups.showInList": "Mostrar en la lista de correo"
 }

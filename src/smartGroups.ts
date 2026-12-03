@@ -21,6 +21,8 @@ export interface SmartGroup {
   color?: string
   /** Labels only: answering the message takes the label off it. */
   clearOnReply?: true
+  /** Labels only: the label filters and shows in the reader, but stays out of the mail list's rows. */
+  hideInList?: true
 }
 /** `groups` say what a message is about; `labels` say what it needs. A label with children is a set that gives a message at most one of them. */
 export interface SmartGroupsAccount { groups: SmartGroup[]; labels?: SmartGroup[] }
@@ -77,7 +79,8 @@ function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budge
       children: normalizeGroups(raw.children, depth + 1, seen, budget, maxDepth),
       ...(icon ? { icon } : {}),
       ...(color ? { color } : {}),
-      ...(raw.clearOnReply === true ? { clearOnReply: true as const } : {})
+      ...(raw.clearOnReply === true ? { clearOnReply: true as const } : {}),
+      ...(raw.hideInList === true ? { hideInList: true as const } : {})
     })
   }
   return groups

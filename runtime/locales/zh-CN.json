@@ -637,5 +637,6 @@
   "email.smartGroups.tagMenu": "{{name}} 的选项",
   "email.smartGroups.sendersOne": "1 位发件人",
   "email.smartGroups.showEmpty": "显示 {{count}} 个空分组",
-  "email.smartGroups.hideEmpty": "隐藏空分组"
+  "email.smartGroups.hideEmpty": "隐藏空分组",
+  "email.smartGroups.showInList": "在邮件列表中显示"
 }
