@@ -39,6 +39,40 @@ function rules(): Map<string, string> {
 }
 
 describe('Email sidebar layout', () => {
+  it('settles when a row height measured by the observer waits behind a mail update', async () => {
+    setup()
+    const store = getStore()
+    await store.whenReady
+    let height = 120
+    const observers = new Set<() => void>()
+    class Observer { constructor(private callback: () => void) { observers.add(callback) } observe(): void {} unobserve(): void {} disconnect(): void { observers.delete(this.callback) } }
+    const offset = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.classList.contains('email-message-slot') ? height : 0 })
+    vi.stubGlobal('ResizeObserver', Observer)
+    const errors: unknown[] = []
+    const onError = (event: ErrorEvent): void => { errors.push(event.error); event.preventDefault() }
+    window.addEventListener('error', onError)
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }, acting = environment.IS_REACT_ACT_ENVIRONMENT
+    try {
+      render(<Panel />)
+      await screen.findByText('Twelve herons.', {}, { timeout: 10 }).catch(() => screen.findAllByText('Heron count'))
+      environment.IS_REACT_ACT_ENVIRONMENT = false
+      for (const next of [146, 170, 146]) {
+        height = next
+        for (const measure of [...observers]) measure()
+        store.setQuery(`heron ${next}`)
+        await new Promise((resolve) => setTimeout(resolve, 60))
+      }
+      expect(errors).toEqual([])
+      expect(screen.getByLabelText('Search mail')).toBeInTheDocument()
+      expect(logged).not.toHaveBeenCalledWith(expect.stringContaining('above error'), expect.anything())
+    } finally {
+      environment.IS_REACT_ACT_ENVIRONMENT = acting
+      window.removeEventListener('error', onError)
+      logged.mockRestore(); offset.mockRestore(); vi.unstubAllGlobals()
+    }
+  })
+
   it('draws the sidebar toolbar as one standard header row: 37px content and a 1px bottom line in a 38px bar', () => {
     const css = rules()
     const bar = css.get('.email-panel .email-panel-toolbar > :is(.email-mailbox-controls,.email-add-account)')

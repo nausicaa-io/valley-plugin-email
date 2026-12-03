@@ -2,10 +2,10 @@ import type { ValleyPluginApi } from '@valley/plugin-sdk'
 import type { AiClassificationResult, AiModelRef } from '@valley/plugin-sdk/ai'
 import { nextPaletteColor, normalizePaletteValue, paletteColorForKey } from '@valley/plugin-sdk/palette'
 import { digest } from './backend/identity'
-import { encodeCategoryKeys, MAX_GROUPS_PER_MESSAGE, normalizeCategoryIds } from './backend/categories'
-import type { EmailFilters } from './mailTypes'
+import { encodeCategoryKeys, MAX_GROUPS_PER_MESSAGE, MAX_LABELS_PER_MESSAGE, normalizeCategoryIds, normalizeLabelIds } from './backend/categories'
+import type { EmailFilters, EmailMailboxView } from './mailTypes'
 
-export { encodeCategoryKeys, MAX_GROUPS_PER_MESSAGE, normalizeCategoryIds }
+export { encodeCategoryKeys, MAX_GROUPS_PER_MESSAGE, MAX_LABELS_PER_MESSAGE, normalizeCategoryIds, normalizeLabelIds }
 
 export type SmartGroupRule = { kind: 'address'; value: string } | { kind: 'domain'; value: string } | { kind: 'contact'; contactId: string; label: string }
 export interface SmartGroup {
@@ -19,9 +19,12 @@ export interface SmartGroup {
   icon?: string
   /** Valley palette reference (`palette:<id>`) or `#rrggbb`. */
   color?: string
+  /** Labels only: answering the message takes the label off it. */
+  clearOnReply?: true
 }
-export interface SmartGroupsAccount { groups: SmartGroup[] }
-export interface SmartGroupsConfig { version: 1; enabled: boolean; multiGroup: boolean; provider: AiModelRef | null; dailyLimit: number; accounts: Record<string, SmartGroupsAccount> }
+/** `groups` say what a message is about; `labels` say what it needs. A label with children is a set that gives a message at most one of them. */
+export interface SmartGroupsAccount { groups: SmartGroup[]; labels?: SmartGroup[] }
+export interface SmartGroupsConfig { version: 1; enabled: boolean; multiGroup: boolean; labels: boolean; provider: AiModelRef | null; dailyLimit: number; accounts: Record<string, SmartGroupsAccount> }
 export interface SmartGroupEntry { group: SmartGroup; depth: number; path: string[]; parentId: string | null }
 export type SmartGroupOutcome = { status: 'decided'; categoryId: string | null; categoryIds?: string[]; confidence: number | null; source: 'rule' | 'ai' | null; /** An ungrouped result's most likely top-level group below its threshold, for threshold tuning. */ best?: { categoryId: string; confidence: number } }
   | { status: 'paused'; reason: 'unavailable' | 'rate-limited'; retryAt: number }
@@ -30,7 +33,7 @@ export type SmartGroupClassifier = (categories: { id: string; description: strin
 
 export const SMART_GROUPS_FILE = 'smart-groups.json'
 export const NO_GROUP = 'uncategorized'
-export const SMART_GROUP_LIMITS = { depth: 3, siblings: 254, groups: 500, rules: 50, name: 80, decision: 2000, value: 320 } as const
+export const SMART_GROUP_LIMITS = { depth: 3, labelDepth: 2, siblings: 254, groups: 500, rules: 50, name: 80, decision: 2000, value: 320 } as const
 export const DEFAULT_THRESHOLD = 60
 
 const ICON_NAME = /^[^/\\.][^/\\]{0,80}$/
@@ -39,7 +42,7 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 const normalizeIcon = (value: unknown): string | undefined => typeof value === 'string' && ICON_NAME.test(value.trim()) ? value.trim() : undefined
 const normalizeColor = (value: unknown): string | undefined => normalizePaletteValue(typeof value === 'string' ? value.trim() : undefined)
 
-export const emptySmartGroups = (): SmartGroupsConfig => ({ version: 1, enabled: false, multiGroup: true, provider: null, dailyLimit: 100, accounts: {} })
+export const emptySmartGroups = (): SmartGroupsConfig => ({ version: 1, enabled: false, multiGroup: true, labels: false, provider: null, dailyLimit: 100, accounts: {} })
 export const dailyLimitValue = (value: unknown): number => Math.max(0, Math.min(10000, Math.floor(Number(value ?? 100) || 0)))
 export const newGroupId = (): string => `g-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
 
@@ -54,8 +57,8 @@ function normalizeRule(value: unknown): SmartGroupRule | null {
   return { kind: raw.kind, value: raw.kind === 'domain' ? entry.replace(/^@+/, '') : entry }
 }
 
-function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budget: { left: number }): SmartGroup[] {
-  if (!Array.isArray(value) || depth >= SMART_GROUP_LIMITS.depth) return []
+function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budget: { left: number }, maxDepth: number = SMART_GROUP_LIMITS.depth): SmartGroup[] {
+  if (!Array.isArray(value) || depth >= maxDepth) return []
   const groups: SmartGroup[] = []
   for (const item of value) {
     if (groups.length >= SMART_GROUP_LIMITS.siblings || budget.left <= 0) break
@@ -71,17 +74,19 @@ function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budge
       decision: text(raw.decision, SMART_GROUP_LIMITS.decision),
       threshold: Number.isFinite(threshold) ? Math.max(0, Math.min(100, Math.round(threshold))) : DEFAULT_THRESHOLD,
       rules: (Array.isArray(raw.rules) ? raw.rules : []).slice(0, SMART_GROUP_LIMITS.rules).map(normalizeRule).filter((rule): rule is SmartGroupRule => Boolean(rule)),
-      children: normalizeGroups(raw.children, depth + 1, seen, budget),
+      children: normalizeGroups(raw.children, depth + 1, seen, budget, maxDepth),
       ...(icon ? { icon } : {}),
-      ...(color ? { color } : {})
+      ...(color ? { color } : {}),
+      ...(raw.clearOnReply === true ? { clearOnReply: true as const } : {})
     })
   }
   return groups
 }
 
 export function normalizeAccount(value: unknown): SmartGroupsAccount {
-  const raw = record(value)
-  return { groups: normalizeGroups(raw.groups, 0, new Set(), { left: SMART_GROUP_LIMITS.groups }) }
+  const raw = record(value), seen = new Set<string>(), budget = { left: SMART_GROUP_LIMITS.groups }
+  const groups = normalizeGroups(raw.groups, 0, seen, budget)
+  return { groups, ...(Array.isArray(raw.labels) ? { labels: normalizeGroups(raw.labels, 0, seen, budget, SMART_GROUP_LIMITS.labelDepth) } : {}) }
 }
 
 function normalizeProvider(value: unknown): AiModelRef | null {
@@ -93,7 +98,7 @@ export function normalizeSmartGroups(value: unknown): SmartGroupsConfig {
   const raw = record(value)
   const accounts: Record<string, SmartGroupsAccount> = {}
   for (const [id, account] of Object.entries(record(raw.accounts)).slice(0, 100)) if (id.trim()) accounts[id] = normalizeAccount(account)
-  return { version: 1, enabled: raw.enabled === true, multiGroup: raw.multiGroup !== false, provider: normalizeProvider(raw.provider), dailyLimit: dailyLimitValue(raw.dailyLimit), accounts }
+  return { version: 1, enabled: raw.enabled === true, multiGroup: raw.multiGroup !== false, labels: raw.labels === true, provider: normalizeProvider(raw.provider), dailyLimit: dailyLimitValue(raw.dailyLimit), accounts }
 }
 
 /** One-time transfer of the former global categories: every account gets them as top-level groups with the same ids, so existing assignments keep resolving. */
@@ -105,15 +110,19 @@ export function migrateLegacyGrouping(legacy: unknown, sharedGroups: { id: strin
   return config
 }
 
-/** Accounts without an entry get the starter groups once the switch is on; an account emptied by the user stays empty. */
-export function fillStarters(config: SmartGroupsConfig, accounts: { id: string }[], starters: () => SmartGroup[]): boolean {
+/** Accounts without an entry get the starter groups once the switch is on, and the starter labels once labels are on; an account emptied by the user stays empty. */
+export function fillStarters(config: SmartGroupsConfig, accounts: { id: string }[], starters: () => SmartGroup[], labelStarters: () => SmartGroup[] = () => []): boolean {
   if (!config.enabled) return false
   let changed = false
   for (const account of accounts) {
-    if (config.accounts[account.id]) continue
-    const groups = starters()
-    if (!groups.length) break
-    config.accounts[account.id] = normalizeAccount({ groups }); changed = true
+    if (!config.accounts[account.id]) {
+      const groups = starters()
+      if (groups.length) { config.accounts[account.id] = normalizeAccount({ groups }); changed = true }
+    }
+    const entry = config.accounts[account.id]
+    if (!config.labels || !entry || entry.labels) continue
+    const labels = labelStarters()
+    if (labels.length) { config.accounts[account.id] = normalizeAccount({ ...entry, labels }); changed = true }
   }
   return changed
 }
@@ -126,7 +135,7 @@ export function adoptAccountKeys(config: SmartGroupsConfig, accounts: { id: stri
     const account = accounts.find(candidate => candidate.address.trim().toLowerCase() === key.trim().toLowerCase())
     if (!account) continue
     const adopted = config.accounts[key], existing = config.accounts[account.id]
-    config.accounts[account.id] = existing ? normalizeAccount({ groups: [...existing.groups, ...adopted.groups] }) : adopted
+    config.accounts[account.id] = existing ? normalizeAccount({ groups: [...existing.groups, ...adopted.groups], ...(existing.labels || adopted.labels ? { labels: [...existing.labels ?? [], ...adopted.labels ?? []] } : {}) }) : adopted
     delete config.accounts[key]
     changed = true
   }
@@ -199,6 +208,11 @@ export async function countGroupedMessages(
 }
 
 const FALLBACK_ICON_HINTS: [RegExp, string][] = [
+  [/recipe|cook/i, 'chef-hat'],
+  [/deliver|courier/i, 'truck'],
+  [/health|doctor|medic|clinic|pharma/i, 'activity'],
+  [/bank|invest|finance|money/i, 'landmark'],
+  [/house|home|housing/i, 'home'],
   [/deal|coupon|discount|voucher|offer|sale/i, 'percent'],
   [/promo|market|advert|\bads?\b|campaign/i, 'megaphone'],
   [/newsletter|digest|roundup|blog|editorial/i, 'newspaper'],
@@ -425,6 +439,40 @@ export async function decideSmartGroup(
     ...(!chosen && best ? { best: { categoryId: best.group.id, confidence: rounded(best.confidence) } } : {}) }
 }
 
+/** The labels a message can carry: a set's children, and every label that stands alone. */
+export const assignableLabels = (labels: SmartGroup[]): SmartGroup[] => labels.flatMap((label) => label.children.length ? label.children : [label])
+
+/**
+ * Asks one question per label set ("which of these, or none?") and one per label that stands alone, so labels of different sets
+ * never compete for the same probability. Within a set a sender rule decides first; otherwise the most likely label at or above its
+ * own threshold wins.
+ */
+export async function decideLabels(
+  labels: SmartGroup[],
+  message: { sender: string; contactIds: ReadonlySet<string> },
+  classify?: SmartGroupClassifier
+): Promise<{ status: 'decided'; labelIds: string[] } | Extract<SmartGroupOutcome, { status: 'paused' }>> {
+  const labelIds: string[] = []
+  for (const entry of labels) {
+    const set = entry.children.length ? entry.children : [entry]
+    const ruled = set.filter((label) => label.rules.some((rule) => ruleMatches(rule, message.sender, message.contactIds)))
+    if (ruled.length) { labelIds.push(...ruled.map((label) => label.id)); continue }
+    const eligible = classify ? set.map((label) => ({ label, description: groupAiDescription(label) })).filter((item) => Boolean(item.description)) : []
+    if (!classify || !eligible.length) continue
+    const result = await classify([
+      ...eligible.map(({ label, description }) => ({ id: label.id, description })),
+      { id: NO_GROUP, description: 'None of these applies to this message.' }
+    ])
+    if (result.status === 'paused') return result
+    const best = eligible
+      .map(({ label }) => ({ label, probability: Number(result.probabilities[label.id] ?? 0) }))
+      .filter(({ label, probability }) => probability >= label.threshold / 100)
+      .sort((a, b) => b.probability - a.probability)[0]
+    if (best) labelIds.push(best.label.id)
+  }
+  return { status: 'decided', labelIds: normalizeLabelIds(labelIds) }
+}
+
 /** Strips purely visual properties (`icon`, `color`) so cosmetic tweaks never invalidate classification revisions. */
 function semanticGroups(groups: SmartGroup[]): unknown[] {
   return groups.map((group) => ({
@@ -438,7 +486,7 @@ function semanticGroups(groups: SmartGroup[]): unknown[] {
 }
 
 export const accountRevision = (model: AiModelRef | undefined, account: SmartGroupsAccount, multiGroup = true): Promise<string> =>
-  digest(JSON.stringify([model ?? null, multiGroup, semanticGroups(account.groups)]))
+  digest(JSON.stringify([model ?? null, multiGroup, semanticGroups(account.groups), ...(account.labels?.length ? [semanticGroups(account.labels)] : [])]))
 
 export async function resolveClassifierModel(api: ValleyPluginApi, config: SmartGroupsConfig): Promise<AiModelRef | undefined> {
   return config.provider ?? (await api.ai.defaults()).classification
@@ -455,7 +503,7 @@ export interface SmartGroupsStore {
   dispose(): void
 }
 
-export function createSmartGroupsStore(api: ValleyPluginApi, accounts: () => { id: string; address: string }[], start: Promise<unknown> = Promise.resolve(), starters: () => SmartGroup[] = () => []): SmartGroupsStore {
+export function createSmartGroupsStore(api: ValleyPluginApi, accounts: () => { id: string; address: string }[], start: Promise<unknown> = Promise.resolve(), starters: () => SmartGroup[] = () => [], labelStarters: () => SmartGroup[] = () => []): SmartGroupsStore {
   let config = emptySmartGroups()
   let baseline: NonNullable<ReadBaseline>['baseline'] | null = null
   let exists = false, disposed = false
@@ -486,7 +534,7 @@ export function createSmartGroupsStore(api: ValleyPluginApi, accounts: () => { i
     if (!exists && !accounts().length) return
     const next = structuredClone(config)
     const adopted = adoptAccountKeys(next, accounts())
-    const started = fillStarters(next, accounts(), starters)
+    const started = fillStarters(next, accounts(), starters, labelStarters)
     if (adopted || started || !exists && (next.enabled || Object.keys(next.accounts).length)) await write(next)
   }
   const reload = (): Promise<void> => serialize(async () => { await read(); await persistAdopted() })
@@ -500,7 +548,7 @@ export function createSmartGroupsStore(api: ValleyPluginApi, accounts: () => { i
       for (let attempt = 0; attempt < 4; attempt++) {
         const draft = structuredClone(config)
         const next = normalizeSmartGroups(mutate(draft) ?? draft)
-        fillStarters(next, accounts(), starters)
+        fillStarters(next, accounts(), starters, labelStarters)
         if (await write(next)) return
         await read()
       }
@@ -509,31 +557,6 @@ export function createSmartGroupsStore(api: ValleyPluginApi, accounts: () => { i
     dispose: () => { disposed = true; off(); listeners.clear() }
   }
 }
-
-const starter = (id: string, name: string, decision: string, icon: string, color: string, children: SmartGroup[] = []): SmartGroup => ({
-  id, name, decision, threshold: DEFAULT_THRESHOLD, rules: [], children, icon, color
-})
-
-/** Ready-made groups with distinct icons, colours and clear AI criteria; names and descriptions come from the active catalog. */
-export const starterGroups = (t: (key: string) => string): SmartGroup[] => [
-  starter('personal', t('email.smartGroups.starter.personal'), t('email.smartGroups.starter.personalWhen'), 'user', 'palette:blue', [
-    starter('personal-family', t('email.smartGroups.starter.family'), t('email.smartGroups.starter.familyWhen'), 'users', 'palette:pink'),
-    starter('personal-events', t('email.smartGroups.starter.events'), t('email.smartGroups.starter.eventsWhen'), 'calendar', 'palette:purple')
-  ]),
-  starter('work', t('email.smartGroups.starter.work'), t('email.smartGroups.starter.workWhen'), 'briefcase', 'palette:indigo'),
-  starter('receipts', t('email.smartGroups.starter.receipts'), t('email.smartGroups.starter.receiptsWhen'), 'receipt', 'palette:green', [
-    starter('receipts-subscriptions', t('email.smartGroups.starter.subscriptions'), t('email.smartGroups.starter.subscriptionsWhen'), 'repeat', 'palette:teal'),
-    starter('receipts-bills', t('email.smartGroups.starter.bills'), t('email.smartGroups.starter.billsWhen'), 'credit-card', 'palette:gold')
-  ]),
-  starter('orders', t('email.smartGroups.starter.orders'), t('email.smartGroups.starter.ordersWhen'), 'package', 'palette:amber'),
-  starter('travel', t('email.smartGroups.starter.travel'), t('email.smartGroups.starter.travelWhen'), 'plane', 'palette:cyan'),
-  starter('ads', t('email.smartGroups.starter.ads'), t('email.smartGroups.starter.adsWhen'), 'megaphone', 'palette:orange', [
-    starter('ads-promotions', t('email.smartGroups.starter.promotions'), t('email.smartGroups.starter.promotionsWhen'), 'sparkles', 'palette:orange'),
-    starter('ads-deals', t('email.smartGroups.starter.deals'), t('email.smartGroups.starter.dealsWhen'), 'percent', 'palette:amber'),
-    starter('ads-newsletters', t('email.smartGroups.starter.newsletters'), t('email.smartGroups.starter.newslettersWhen'), 'newspaper', 'palette:violet')
-  ]),
-  starter('security', t('email.smartGroups.starter.security'), t('email.smartGroups.starter.securityWhen'), 'shield', 'palette:red')
-]
 
 export const newSmartGroup = (name = '', extra: Partial<Pick<SmartGroup, 'icon' | 'color' | 'decision'>> = {}): SmartGroup => ({
   id: newGroupId(),
@@ -565,6 +588,33 @@ export const moveGroup = (groups: SmartGroup[], id: string, delta: -1 | 1): Smar
 export const addGroup = (groups: SmartGroup[], parentId: string | null, group: SmartGroup): SmartGroup[] =>
   parentId ? editSiblings(groups, parentId, (siblings, index) => siblings.map((item, position) => position === index ? { ...item, children: [...item.children, group] } : item)) : [...groups, group]
 
+const subtreeHeight = (group: SmartGroup): number => 1 + Math.max(0, ...group.children.map(subtreeHeight))
+
+/** Whether `id` can move into `parentId` (`null`: the top level): not into itself or its own subgroups, and no deeper than `maxDepth`. */
+export function canMoveInto(groups: SmartGroup[], id: string, parentId: string | null, maxDepth: number): boolean {
+  const path = findGroupPath(groups, id), group = path?.at(-1)
+  if (!group) return false
+  const parent = parentId === null ? [] : findGroupPath(groups, parentId)
+  return Boolean(parent) && !parent!.some((item) => item.id === id) && parent!.length + subtreeHeight(group) <= maxDepth
+}
+
+/** Moves a group with its subgroups to the end of another group (`null`: the top level). */
+export function moveGroupInto(groups: SmartGroup[], id: string, parentId: string | null, maxDepth: number): SmartGroup[] {
+  const path = findGroupPath(groups, id)
+  if (!path || (path.at(-2)?.id ?? null) === parentId || !canMoveInto(groups, id, parentId, maxDepth)) return groups
+  return addGroup(removeGroup(groups, id), parentId, path[path.length - 1])
+}
+
+/** Moves a group with its subgroups next to another one, on that one's level. */
+export function moveGroupBeside(groups: SmartGroup[], id: string, targetId: string, position: 'before' | 'after', maxDepth: number): SmartGroup[] {
+  const target = findGroupPath(groups, targetId), group = findGroupPath(groups, id)?.at(-1)
+  if (!group || !target || id === targetId || !canMoveInto(groups, id, target.at(-2)?.id ?? null, maxDepth)) return groups
+  return editSiblings(removeGroup(groups, id), targetId, (siblings, index) => {
+    const at = position === 'before' ? index : index + 1
+    return [...siblings.slice(0, at), group, ...siblings.slice(at)]
+  })
+}
+
 export const noGroupFilter = { categoryId: undefined, categoryIds: undefined, categoryAccountId: undefined } satisfies Partial<EmailFilters>
 export function groupFilter(config: SmartGroupsConfig, accountId: string, groupId: string): Pick<EmailFilters, 'categoryId' | 'categoryIds' | 'categoryAccountId'> {
   const path = findGroupPath(config.accounts[accountId]?.groups ?? [], groupId)
@@ -576,9 +626,70 @@ export function groupFilter(config: SmartGroupsConfig, accountId: string, groupI
  * group or its account is gone, and no subtree or account left over from an older picker that saved them without a group.
  */
 export function currentGroupFilter(config: SmartGroupsConfig, filters: EmailFilters): EmailFilters {
-  if (filters.categoryIds === undefined && filters.categoryAccountId === undefined) return filters
-  const next: EmailFilters = { ...filters, ...(filters.categoryAccountId && filters.categoryId ? groupFilter(config, filters.categoryAccountId, filters.categoryId) : { categoryIds: undefined, categoryAccountId: undefined }) }
+  if (filters.categoryIds === undefined && filters.categoryAccountId === undefined && filters.labelIds === undefined) return filters
+  const next: EmailFilters = { ...filters }
+  if (filters.categoryIds !== undefined || filters.categoryAccountId !== undefined) Object.assign(next, filters.categoryAccountId && filters.categoryId ? groupFilter(config, filters.categoryAccountId, filters.categoryId) : { categoryIds: undefined, categoryAccountId: undefined })
+  if (filters.labelIds !== undefined) {
+    const known = new Set(config.enabled && config.labels ? Object.values(config.accounts).flatMap((account) => assignableLabels(account.labels ?? []).map((label) => label.id)) : [])
+    const kept = filters.labelIds.filter((id) => known.has(id))
+    if (kept.length) next.labelIds = kept
+    else delete next.labelIds
+  }
   return JSON.stringify(next) === JSON.stringify(filters) ? filters : next
+}
+
+/** The picked labels as the message query takes them: one list per label set, so sets narrow each other. */
+export function labelQuery(config: SmartGroupsConfig, labelIds: readonly string[] | undefined): string[][] | undefined {
+  if (!labelIds?.length || !config.enabled || !config.labels) return undefined
+  const sets = new Map<string, string[]>()
+  for (const account of Object.values(config.accounts)) {
+    for (const entry of account.labels ?? []) {
+      for (const label of entry.children.length ? entry.children : [entry]) {
+        if (!labelIds.includes(label.id)) continue
+        const key = entry.name.trim().toLowerCase() || entry.id, ids = sets.get(key) ?? []
+        if (!ids.includes(label.id)) ids.push(label.id)
+        sets.set(key, ids)
+      }
+    }
+  }
+  return sets.size ? [...sets.values()] : undefined
+}
+
+export interface LabelChoice { key: string; name: string; icon: string; color: string; ids: string[] }
+/** The labels of the given accounts for the label bar; accounts that use the same set and label names share one entry. */
+export function labelChoices(config: SmartGroupsConfig, accountIds: readonly string[]): LabelChoice[] {
+  if (!config.enabled || !config.labels) return []
+  const choices = new Map<string, LabelChoice>()
+  for (const accountId of accountIds) {
+    for (const entry of config.accounts[accountId]?.labels ?? []) {
+      for (const label of entry.children.length ? entry.children : [entry]) {
+        if (!label.name) continue
+        const key = `${entry.name.trim().toLowerCase()}\u0000${label.name.trim().toLowerCase()}`
+        const choice = choices.get(key) ?? { key, name: label.name, icon: groupDisplayIcon(label), color: groupDisplayColor(label), ids: [] }
+        if (!choice.ids.includes(label.id)) choice.ids.push(label.id)
+        choices.set(key, choice)
+      }
+    }
+  }
+  return [...choices.values()]
+}
+
+/** How many messages carry each label, in all mail of the accounts or in one mailbox view of them. */
+export async function countLabelledMessages(pluginApi: Pick<ValleyPluginApi, 'data'>, accountIds: string[], scope?: { view: EmailMailboxView; folder: string }): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {}
+  if (!accountIds.length) return counts
+  const membership = scope?.view === 'folder' ? { folder: scope.folder } : scope && scope.view !== 'recent' ? { excluded: false, [scope.view]: true } : { excluded: false }
+  let cursor: string | undefined
+  for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+    const page = await pluginApi.data.dataset('messages').query({
+      where: { accountId: { in: accountIds }, labelKeys: { isNull: false }, exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: membership } },
+      select: ['id', 'labelIds'], limit: 500, cursor
+    })
+    for (const row of page.rows) for (const id of normalizeLabelIds(row.labelIds)) counts[id] = (counts[id] ?? 0) + 1
+    cursor = page.cursor
+    if (!cursor || !page.rows.length) break
+  }
+  return counts
 }
 
 /** "Always put mail from" chips: `name@domain` (address), `@domain` (domain), `contact:<id>:<name>` (Contacts entry). */

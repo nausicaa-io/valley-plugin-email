@@ -6,7 +6,7 @@ import config from '../config.json'
 import { createClassificationQueue } from '../src/classificationQueue'
 import { emailStoreContext, mergeFolder } from '../src/backend/cache'
 import {
-  addGroup, adoptAccountKeys, chipRule, createSmartGroupsStore, currentGroupFilter, fillStarters, ruleChip, decideSmartGroup, findGroupPath, groupFilter, migrateLegacyGrouping, moveGroup, normalizeSmartGroups, removeGroup, SMART_GROUPS_FILE,
+  addGroup, adoptAccountKeys, canMoveInto, decideLabels, labelChoices, labelQuery, moveGroupBeside, moveGroupInto, chipRule, createSmartGroupsStore, currentGroupFilter, fillStarters, ruleChip, decideSmartGroup, findGroupPath, groupFilter, migrateLegacyGrouping, moveGroup, normalizeSmartGroups, removeGroup, SMART_GROUPS_FILE,
   type SmartGroup, type SmartGroupClassifier, type SmartGroupsConfig
 } from '../src/smartGroups'
 
@@ -93,7 +93,63 @@ describe('smart group decisions', () => {
   })
 })
 
+describe('labels', () => {
+  const labels = (): SmartGroup[] => [
+    group('reply', 60, { decision: '', children: [group('needs', 60), group('waiting', 60, { rules: [{ kind: 'domain', value: 'kin.example' }] })] }),
+    group('priority', 60, { decision: '', children: [group('urgent', 70), group('low', 60)] }),
+    group('alone', 60)
+  ]
+
+  it('asks one question per set so labels of different sets never compete', async () => {
+    const provider = fakeProvider({ needs: 0.9, urgent: 0.8, alone: 0.2 })
+    expect(await decideLabels(labels(), nobody, provider.classify)).toEqual({ status: 'decided', labelIds: ['needs', 'urgent'] })
+    expect(provider.seen).toEqual([['needs', 'waiting', 'uncategorized'], ['urgent', 'low', 'uncategorized'], ['alone', 'uncategorized']])
+    expect(await decideLabels(labels(), nobody, fakeProvider({ urgent: 0.69 }).classify)).toEqual({ status: 'decided', labelIds: [] })
+  })
+
+  it('lets a sender rule answer a set without the AI and passes a paused provider through', async () => {
+    const provider = fakeProvider({ needs: 0.9 })
+    expect(await decideLabels(labels(), { sender: 'aunt@kin.example', contactIds: new Set() }, provider.classify)).toEqual({ status: 'decided', labelIds: ['waiting'] })
+    expect(provider.seen[0]).toEqual(['urgent', 'low', 'uncategorized'])
+    expect(await decideLabels(labels(), nobody, async () => ({ status: 'paused', reason: 'rate-limited', retryAt: 42 }))).toEqual({ status: 'paused', reason: 'rate-limited', retryAt: 42 })
+  })
+
+  it('keeps labels two levels deep, apart from group ids, and off until switched on', () => {
+    const parsed = normalizeSmartGroups({ enabled: true, accounts: { forest: { groups: [{ id: 'a' }], labels: [{ id: 'a' }, { id: 'set', children: [{ id: 'x', clearOnReply: true, children: [{ id: 'deep' }] }] }] } } })
+    expect(parsed.labels).toBe(false)
+    expect(parsed.accounts.forest.labels!.map(item => item.id)).toEqual(['set'])
+    expect(parsed.accounts.forest.labels![0].children[0]).toMatchObject({ id: 'x', clearOnReply: true, children: [] })
+    expect(labelQuery(parsed, ['x'])).toBeUndefined()
+    expect(normalizeSmartGroups({ accounts: { forest: { groups: [] } } }).accounts.forest).not.toHaveProperty('labels')
+  })
+
+  it('merges equal labels of several accounts and drops picked labels that no longer exist', () => {
+    const named = (id: string, name: string, children: SmartGroup[] = []) => group(id, 60, { name, children })
+    const config: SmartGroupsConfig = { ...normalizeSmartGroups({ enabled: true, labels: true }), accounts: {
+      forest: { groups: [], labels: [named('r1', 'Reply', [named('n1', 'Needs reply')]), named('p1', 'Priority', [named('u1', 'Urgent')])] },
+      wetland: { groups: [], labels: [named('r2', 'reply', [named('n2', 'Needs Reply')])] }
+    } }
+    expect(labelChoices(config, ['forest', 'wetland']).map(choice => choice.ids)).toEqual([['n1', 'n2'], ['u1']])
+    expect(labelQuery(config, ['n1', 'n2', 'u1'])).toEqual([['n1', 'n2'], ['u1']])
+    expect(currentGroupFilter(config, { spam: 'all', labelIds: ['n1', 'gone'] })).toEqual({ spam: 'all', labelIds: ['n1'] })
+    expect(currentGroupFilter({ ...config, labels: false }, { spam: 'all', labelIds: ['n1'] })).toEqual({ spam: 'all' })
+  })
+})
+
 describe('smart group configuration', () => {
+  it('moves groups across levels with their subgroups and never too deep or into themselves', () => {
+    const groups = tree()
+    expect(moveGroupInto(groups, 'billing', 'family', 3)[1].children.map(item => item.id)).toEqual(['dinner', 'photos', 'billing'])
+    expect(moveGroupInto(groups, 'billing', null, 3).map(item => item.id)).toEqual(['receipts', 'family', 'billing'])
+    expect(moveGroupInto(groups, 'family', 'receipts', 3)[0].children.map(item => item.id)).toEqual(['subscriptions', 'billing', 'family'])
+    expect(moveGroupInto(groups, 'family', 'billing', 3)).toBe(groups)
+    expect(moveGroupInto(groups, 'receipts', 'billing', 3)).toBe(groups)
+    expect(canMoveInto(groups, 'family', 'receipts', 2)).toBe(false)
+    expect(moveGroupBeside(groups, 'photos', 'subscriptions', 'after', 3)[0].children.map(item => item.id)).toEqual(['subscriptions', 'photos', 'billing'])
+    expect(moveGroupBeside(groups, 'family', 'receipts', 'before', 3).map(item => item.id)).toEqual(['family', 'receipts'])
+    expect(moveGroupBeside(groups, 'receipts', 'billing', 'before', 3)).toBe(groups)
+  })
+
   it('normalizes limits, duplicate ids, thresholds and the reserved none id', () => {
     const deep = { id: 'a', children: [{ id: 'b', children: [{ id: 'c', children: [{ id: 'd' }] }] }] }
     const parsed = normalizeSmartGroups({ enabled: true, dailyLimit: 99999, accounts: { forest: { enabled: true, groups: [deep, { id: 'a' }, { id: 'uncategorized' }, { id: 'e', threshold: 140, rules: [{ kind: 'domain', value: '@Kin.Example' }, { kind: 'regex', value: '.*' }] }] } } })

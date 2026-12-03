@@ -5,11 +5,12 @@ import type { AiConnectionStatus, AiModelInfo } from '@valley/plugin-sdk/ai'
 import { createMailMock } from './mailMock'
 import { register } from '../src/index'
 import { Settings } from '../src/Settings'
-import { MailboxControls } from '../src/Panel'
+import { MailboxControls, Panel } from '../src/Panel'
+import { queryMessages } from '../src/backend/query'
 import { MessageOrganization } from '../src/Organization'
 import { getStore } from '../src/store'
 import { emailStoreContext, mergeFolder } from '../src/backend/cache'
-import { SMART_GROUPS_FILE } from '../src/smartGroups'
+import { SMART_GROUPS_FILE, type SmartGroup } from '../src/smartGroups'
 import type { EmailMessageDetail } from '../src/mailTypes'
 
 let dispose: (() => void | Promise<void>) | undefined
@@ -32,7 +33,7 @@ function mailbox() {
 const file = async (mock: ReturnType<typeof mailbox>) => JSON.parse((await mock.api.data.files.readText(SMART_GROUPS_FILE)) ?? '{}')
 
 describe('Smart groups settings', () => {
-  it('lives on the Grouping subpage with overviewable icon/colour cards, Jev model choice and Marketing & Promotions starters', async () => {
+  it('lives on the Grouping subpage with one tree per account, one open editor, ready-made groups and labels', async () => {
     const mock = mailbox()
     mock.api.ai.connections = vi.fn(async () => [
       { id: 'jev-main', provider: 'jev', providerName: 'Jev', providerCapabilities: ['classification', 'models'] },
@@ -51,13 +52,18 @@ describe('Smart groups settings', () => {
     await waitFor(async () => expect(Object.keys((await file(mock)).accounts)).toEqual(['forest', 'wetland']))
     const starters = (await file(mock)).accounts.forest.groups
     expect(starters.map((group: { name: string; icon?: string; color?: string; children: { name: string }[] }) => [group.name, group.icon, group.color, group.children.map(child => child.name)])).toEqual([
-      ['Personal', 'user', 'palette:blue', ['Family', 'Invitations & Events']],
-      ['Work', 'briefcase', 'palette:indigo', []],
-      ['Receipts & Finance', 'receipt', 'palette:green', ['Subscriptions', 'Bills']],
-      ['Orders & Shipping', 'package', 'palette:amber', []],
-      ['Travel', 'plane', 'palette:cyan', []],
-      ['Ads & Promotions', 'megaphone', 'palette:orange', ['Promotions & Marketing', 'Deals & Offers', 'Newsletters']],
-      ['Security & Alerts', 'shield', 'palette:red', []]
+      ['Personal', 'user', 'palette:blue', ['Family', 'Friends', 'Invitations & Events']],
+      ['Work', 'briefcase', 'palette:indigo', ['Meetings', 'Projects', 'Jobs & Applications']],
+      ['Receipts & Bills', 'receipt', 'palette:green', ['Purchase receipts', 'Bills', 'Subscriptions', 'Refunds', 'Donations']],
+      ['Orders & Deliveries', 'package', 'palette:amber', ['Order confirmations', 'Deliveries', 'Ready for pickup', 'Returns & Claims']],
+      ['Money & Bank', 'landmark', 'palette:forest', ['Bank & Cards', 'Investments', 'Taxes', 'Insurance']],
+      ['Travel', 'plane', 'palette:cyan', ['Flights', 'Trains & Transit', 'Hotels & Stays', 'Cars & Rides']],
+      ['Food & Recipes', 'utensils', 'palette:coral', ['Recipes', 'Restaurants', 'Food delivery & Groceries']],
+      ['Health', 'activity', 'palette:rose', ['Appointments', 'Results & Prescriptions', 'Fitness & Sport']],
+      ['Social networks', 'message-square', 'palette:sky', ['Messages & Mentions', 'Activity & Suggestions', 'Communities & Forums']],
+      ['Apps & Services', 'bell', 'palette:muted-blue', ['Updates & Terms', 'Developer', 'Support']],
+      ['Ads & Promotions', 'megaphone', 'palette:orange', ['Promotions & Marketing', 'Deals & Offers', 'Newsletters', 'Surveys & Reviews']],
+      ['Security & Alerts', 'shield', 'palette:red', ['Sign-in codes', 'Sign-in alerts', 'Account changes']]
     ])
 
     const ai = await screen.findByRole('combobox', { name: 'AI' })
@@ -71,37 +77,91 @@ describe('Smart groups settings', () => {
     await waitFor(async () => expect((await file(mock)).provider).toEqual({ provider: 'jev', connectionId: 'jev-main', model: 'jev-latest' }))
 
     expect(screen.getByRole('combobox', { name: 'Account' })).toHaveValue('forest')
-    // Cards start collapsed for a clean bird's-eye overview.
-    expect(screen.queryByRole('spinbutton', { name: /How sure/ })).toBeNull()
+    // A long tree starts with its groups only, each naming its subgroups, and every row is closed.
+    expect(screen.queryByRole('button', { name: 'Edit Deliveries' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Edit Orders & Deliveries' })).toHaveTextContent('Order confirmations, Deliveries, Ready for pickup, Returns & Claims')
+    fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+    expect(screen.getByRole('button', { name: 'Edit Deliveries' })).toBeInTheDocument()
+    expect(screen.queryByRole('slider', { name: /How sure/ })).toBeNull()
     expect(screen.queryByRole('textbox', { name: /Always put mail from/ })).toBeNull()
+    const groupsOf = async () => (await file(mock)).accounts.forest.groups as SmartGroup[]
+    const travel = async () => (await groupsOf())[5]
 
-    // Expand Travel and edit its name, sorting sentence, certainty and sender rule.
-    fireEvent.click(screen.getByRole('button', { name: 'Expand Travel' }))
+    // Edit Travel: its name, sorting sentence, certainty and sender rule.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Travel' }))
     const rename = await screen.findByRole('textbox', { name: 'Group name' })
     fireEvent.change(rename, { target: { value: 'Trips' } }); fireEvent.keyDown(rename, { key: 'Enter' })
-    await waitFor(async () => expect((await file(mock)).accounts.forest.groups[4].name).toBe('Trips'))
-
+    await waitFor(async () => expect((await travel()).name).toBe('Trips'))
     const sentence = await screen.findByRole('textbox', { name: 'Put mail in Trips when…' })
     fireEvent.change(sentence, { target: { value: 'it is a train or plane ticket' } }); fireEvent.blur(sentence)
-    await waitFor(async () => expect((await file(mock)).accounts.forest.groups[4].decision).toBe('it is a train or plane ticket'))
-
-    const sure = screen.getByRole('spinbutton', { name: 'How sure for Trips, in percent' })
-    fireEvent.change(sure, { target: { value: '75' } }); fireEvent.blur(sure)
+    await waitFor(async () => expect((await travel()).decision).toBe('it is a train or plane ticket'))
+    const sure = screen.getByRole('slider', { name: 'How sure for Trips, in percent' })
+    fireEvent.change(sure, { target: { value: '75' } }); fireEvent.pointerUp(sure)
     const always = screen.getByRole('textbox', { name: 'Always put mail from these senders in Trips' })
     fireEvent.change(always, { target: { value: 'Tickets@Rail.example' } }); fireEvent.keyDown(always, { key: 'Enter' })
-    await waitFor(async () => expect((await file(mock)).accounts.forest.groups[4]).toMatchObject({ threshold: 75, rules: [{ kind: 'address', value: 'tickets@rail.example' }] }))
+    await waitFor(async () => expect(await travel()).toMatchObject({ threshold: 75, rules: [{ kind: 'address', value: 'tickets@rail.example' }] }))
 
-    // Add a subgroup under Trips and name it Rail.
+    // Only one editor is open at a time.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Health' }))
+    expect(screen.getAllByRole('textbox', { name: 'Group name' })).toHaveLength(1)
+    expect(screen.getByRole('textbox', { name: 'Group name' })).toHaveValue('Health')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Trips' }))
+
+    // A new subgroup opens its own editor with the name ready to type, and can be moved into another group.
     fireEvent.click(screen.getByRole('button', { name: 'Add subgroup to Trips' }))
-    await waitFor(() => expect(screen.getAllByRole('textbox', { name: 'Group name' })).toHaveLength(2))
-    const childName = screen.getAllByRole('textbox', { name: 'Group name' })[1]
-    fireEvent.change(childName, { target: { value: 'Rail' } }); fireEvent.keyDown(childName, { key: 'Enter' })
-    await waitFor(async () => expect((await file(mock)).accounts.forest.groups[4].children).toEqual([expect.objectContaining({ name: 'Rail', threshold: 60 })]))
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Group name' })).toHaveValue(''))
+    const childName = screen.getByRole('textbox', { name: 'Group name' })
+    fireEvent.change(childName, { target: { value: 'Rail passes' } }); fireEvent.keyDown(childName, { key: 'Enter' })
+    await waitFor(async () => expect((await travel()).children.at(-1)).toMatchObject({ name: 'Rail passes', threshold: 60 }))
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Group that contains Rail passes' }), { target: { value: 'receipts' } })
+    await waitFor(async () => expect((await groupsOf())[2].children.at(-1)?.name).toBe('Rail passes'))
+    expect((await travel()).children.map(child => child.name)).not.toContain('Rail passes')
 
-    // Context menu removes Security & Alerts.
-    fireEvent.contextMenu(screen.getByRole('button', { name: 'Expand Security & Alerts' }))
-    await waitFor(() => expect(openMenu).toHaveBeenCalled())
-    await waitFor(async () => expect((await file(mock)).accounts.forest.groups.some((g: { name: string }) => g.name === 'Security & Alerts')).toBe(false))
+    // Subgroups fold away; a search finds them again.
+    fireEvent.click(screen.getByRole('button', { name: 'Hide subgroups of Receipts & Bills' }))
+    expect(screen.queryByRole('button', { name: 'Edit Rail passes' })).toBeNull()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search groups' }), { target: { value: 'rail pass' } })
+    expect(screen.getByRole('button', { name: 'Edit Rail passes' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Edit Health' })).toBeNull()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search groups' }), { target: { value: '' } })
+
+    // The row menu removes Security & Alerts, but only after a confirmation that says what happens to its mail.
+    const confirm = vi.mocked(mock.api.ui.confirm)
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Edit Security & Alerts' }))
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Remove Security & Alerts?', message: expect.stringContaining('3 subgroups') })))
+    expect((await groupsOf()).some(group => group.name === 'Security & Alerts')).toBe(true)
+    confirm.mockResolvedValueOnce('remove')
+    fireEvent.click(screen.getByRole('button', { name: 'More for Security & Alerts' }))
+    await waitFor(async () => expect((await groupsOf()).some(group => group.name === 'Security & Alerts')).toBe(false))
+
+    // Ready-made groups: a single subgroup brings its group along, the rest can follow.
+    fireEvent.click(screen.getByRole('button', { name: 'Ready-made' }))
+    const gallery = screen.getByRole('group', { name: 'Ready-made groups' })
+    fireEvent.click(within(gallery).getByRole('button', { name: 'Add Sign-in codes' }))
+    await waitFor(async () => expect((await groupsOf()).at(-1)).toMatchObject({ id: 'security', children: [{ id: 'security-codes' }] }))
+    fireEvent.click(within(gallery).getByRole('button', { name: 'Security & Alerts: Add 2 missing' }))
+    await waitFor(async () => expect((await groupsOf()).at(-1)!.children.map(child => child.id)).toEqual(['security-codes', 'security-logins', 'security-account']))
+    fireEvent.click(within(gallery).getByRole('button', { name: 'Add all missing' }))
+    await waitFor(async () => expect((await groupsOf()).map(group => group.id)).toEqual(expect.arrayContaining(['school', 'home', 'official', 'entertainment', 'files'])))
+    expect(new Set((await groupsOf()).map(group => group.id)).size).toBe(17)
+
+    // Labels are a second, separate kind with their own switch and ready-made sets.
+    expect((await file(mock)).accounts.forest.labels).toBeUndefined()
+    fireEvent.click(screen.getByRole('switch', { name: 'Label new mail' }))
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels.map((set: SmartGroup) => [set.name, set.children.map(label => label.name)])).toEqual([
+      ['Reply', ['Needs reply', 'Follow-up', 'Waiting for them']],
+      ['Priority', ['Urgent', 'Important', 'Low priority']],
+      ['To do', ['To pay', 'To confirm or sign', 'To schedule', 'To send', 'To review']],
+      ['Date', ['Deadline', 'Appointment', 'Expires soon']],
+      ['Reading', ['For information', 'Read later', 'Automatic']]
+    ]))
+    const labels = await screen.findByRole('list', { name: 'Labels for forest@example.test' })
+    fireEvent.click(within(labels).getByRole('button', { name: 'Edit Needs reply' }))
+    const clears = within(labels).getByRole('switch', { name: 'Remove when I reply' })
+    expect(clears).toBeChecked()
+    fireEvent.click(clears)
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[0].children[0].clearOnReply).toBeUndefined())
+    expect((await groupsOf())).toHaveLength(17)
 
     // Allow multiple groups toggle defaults on and persists changes.
     const multiSwitch = screen.getByRole('switch', { name: 'Allow multiple groups' })
@@ -117,8 +177,8 @@ describe('Smart groups settings', () => {
 
     // Switch account: wetland still has its own Security & Alerts group.
     fireEvent.change(screen.getByRole('combobox', { name: 'Account' }), { target: { value: 'wetland' } })
-    expect(await screen.findByRole('button', { name: 'Expand Security & Alerts' })).toBeInTheDocument()
-  })
+    expect(await screen.findByRole('button', { name: 'Edit Security & Alerts' })).toBeInTheDocument()
+  }, 30_000)
 })
 
 describe('Smart groups in the mail view', () => {
@@ -193,6 +253,48 @@ describe('Smart groups in the mail view', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Sort again' }))
     await waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: 'v1:bill' })).toMatchObject({ manual: false, source: null }))
     expect(await screen.findByRole('button', { name: 'Sorting…' })).toBeDisabled()
+  })
+
+  it('filters the mail list by labels, narrowing across sets, and takes a label off a message', async () => {
+    const mock = mailbox()
+    const label = (id: string, name: string, color: string, extra = {}) => ({ id, name, decision: name, threshold: 60, rules: [], children: [], icon: 'tag', color, ...extra })
+    await mock.api.data.files.writeTextGuarded(SMART_GROUPS_FILE, JSON.stringify({ ...seeded, labels: true, accounts: { wetland: { groups: [], labels: [] }, forest: { ...seeded.accounts.forest, labels: [
+      { ...label('reply', 'Reply', 'palette:blue'), children: [label('needs', 'Needs reply', 'palette:blue', { clearOnReply: true }), label('waiting', 'Waiting', 'palette:gray')] },
+      { ...label('priority', 'Priority', 'palette:red'), children: [label('urgent', 'Urgent', 'palette:red'), label('low', 'Low', 'palette:gray')] }
+    ] } } }), null)
+    await mergeFolder(emailStoreContext(mock.api.data), 'forest', 'INBOX', [1, 2].map(uid => ({ uid, messageId: `<l-${uid}@example.test>`, from: 'asks@power.example', to: 'forest@example.test', subject: `Question ${uid}`, date: '2026-01-01T00:00:00.000Z', text: 'Body', snippet: '', flags: [], hasAttachments: false })))
+    const [first, second] = (await mock.api.data.dataset('messages').query({})).rows.map(row => String(row.id))
+    dispose = register(mock.api)
+    const store = getStore(mock.api)
+    await store.whenReady; await store.smartGroups.ready
+    await store.assignLabels(first, ['needs', 'urgent'])
+    await store.assignLabels(second, ['needs'])
+    render(<Panel />)
+    const needs = await screen.findByRole('button', { name: /Needs reply/ })
+    await waitFor(() => expect(needs).toHaveTextContent('Needs reply2'))
+    expect(screen.getByRole('button', { name: /Urgent/ })).toHaveTextContent('Urgent1')
+    expect(screen.queryByRole('button', { name: /^Low/ })).toBeNull()
+    fireEvent.click(needs)
+    await waitFor(() => expect(mock.mail.queryMessages).toHaveBeenLastCalledWith(expect.objectContaining({ filters: { labels: [['needs']] } })))
+    fireEvent.click(screen.getByRole('button', { name: /Urgent/ }))
+    await waitFor(() => expect(mock.mail.queryMessages).toHaveBeenLastCalledWith(expect.objectContaining({ filters: { labels: [['needs'], ['urgent']] } })))
+    expect((await queryMessages(emailStoreContext(mock.api.data), { accountId: 'forest', view: 'folder', folder: 'INBOX', filters: { labels: [['needs'], ['urgent']] } })).messages.map(message => [message.id, message.labelIds])).toEqual([[first, ['needs', 'urgent']]])
+    expect((await queryMessages(emailStoreContext(mock.api.data), { accountId: 'forest', view: 'folder', folder: 'INBOX', filters: { labels: [['needs', 'waiting']] } })).messages).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Clear labels' }))
+    await waitFor(() => expect(store.getSnapshot().filters.labelIds).toBeUndefined())
+
+    // The reader shows labels as chips; × settles one without touching the groups.
+    const message = { id: first, accountId: 'forest', folder: 'INBOX', uid: 1, messageId: '<l-1@example.test>', from: 'asks@mail.power.example', to: 'forest@example.test', subject: 'Question 1', date: '2026-01-01T00:00:00.000Z', snippet: '', flags: [], hasAttachments: false, memberships: [],
+      addresses: { from: [{ name: '', address: 'asks@power.example' }], to: [], cc: [], replyTo: [] } } as unknown as EmailMessageDetail
+    render(<MessageOrganization message={message} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Urgent' }))
+    await waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: first })).toMatchObject({ labelIds: ['needs'], labelsManual: true, manual: false }))
+
+    // A chip's menu sorts the sender's mail there from now on.
+    mock.api.ui.openMenu = vi.fn(async () => 'domain')
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Needs reply' }))
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[0].children[0].rules).toEqual([{ kind: 'domain', value: 'mail.power.example' }]))
+    expect(mock.api.ui.openMenu).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ id: 'domain' })]), expect.anything())
   })
 
   it('names the most likely group of an ungrouped message for threshold tuning', async () => {

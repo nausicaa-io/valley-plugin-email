@@ -14,7 +14,7 @@ export function createEmailProjections(api: ValleyPluginApi, changed: () => Prom
       do {
         const selected = all ? undefined : ids.slice(offset, offset += 100)
         if (!all && !selected?.length) break
-        const page = await api.data.dataset('messages').query({ select: ['id', 'from', 'isVip', 'hasContact', 'categoryId', 'categoryIds', 'categoryKeys'], where: selected ? { id: { in: selected } } : undefined, limit: 100, cursor: all ? cursor : undefined })
+        const page = await api.data.dataset('messages').query({ select: ['id', 'from', 'isVip', 'hasContact', 'categoryId', 'categoryIds', 'categoryKeys', 'labelKeys'], where: selected ? { id: { in: selected } } : undefined, limit: 100, cursor: all ? cursor : undefined })
         const provider = api.interop.services.providers(CONTACTS_DIRECTORY_V1)[0]
         const senders = new Map(page.rows.map(row => [String(row.id), parseEmailAddresses(String(row.from)).map(address => address.address.toLowerCase())]))
         const addresses = [...new Set([...senders.values()].flat())]
@@ -34,6 +34,7 @@ export function createEmailProjections(api: ValleyPluginApi, changed: () => Prom
             || row.hasContact !== values.hasContact
             || (row.categoryId ?? null) !== values.categoryId
             || (row.categoryKeys ?? null) !== values.categoryKeys
+            || (row.labelKeys ?? null) !== values.labelKeys
             || !sameCategoryIds(row.categoryIds, values.categoryIds)
           return dirty ? [{ key: { id: String(row.id) }, values }] : []
         })

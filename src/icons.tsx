@@ -174,3 +174,21 @@ export const ArrowUp = (p: IconProps): ReactElement => <Svg {...p}><path d="M12 
 export const ArrowDown = (p: IconProps): ReactElement => <Svg {...p}><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></Svg>
 
 export const Sparkles = (p: IconProps): ReactElement => <Svg {...p}><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z" /><path d="M19 3v3M20.5 4.5h-3M5 17v3M6.5 18.5h-3" /></Svg>
+
+export const Grip = (p: IconProps): ReactElement => (
+  <Svg {...p}>
+    <path strokeWidth={3} d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" />
+  </Svg>
+)
+
+export const More = (p: IconProps): ReactElement => (
+  <Svg {...p}>
+    <path strokeWidth={3.5} d="M5 12h.01M12 12h.01M19 12h.01" />
+  </Svg>
+)
+
+export const Check = (p: IconProps): ReactElement => (
+  <Svg {...p}>
+    <path d="m5 12.5 4.5 4.5L19 7.5" />
+  </Svg>
+)

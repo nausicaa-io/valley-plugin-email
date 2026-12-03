@@ -4,7 +4,7 @@ import { addressParser } from 'postal-mime'
 import type { EmailAddress, EmailMessageDetail, EmailMessageQuery, EmailMessageRef, EmailMessageSummary } from '../mailTypes'
 import type { DatasetPage, DatasetRecord, DatasetWhere } from '@valley/plugin-sdk/datasets'
 import { datasetRequest as request, ensureMembershipFlags, folderProjection, projectAssignments, queryAll, readStructure, removeFromFolder, type EmailStoreContext } from './cache'
-import { normalizeCategoryIds } from './categories'
+import { normalizeCategoryIds, normalizeLabelIds } from './categories'
 import { readAutomationHeaders } from './automation'
 
 export function parseEmailAddresses(value: string, strict = false): EmailAddress[] {
@@ -22,12 +22,13 @@ function summarize(row: DatasetRecord, memberships: DatasetRecord[]): EmailMessa
   const primary = memberships[0]
   const text = (key: string): string => typeof row[key] === 'string' ? row[key] as string : ''
   const categoryIds = normalizeCategoryIds(row.categoryIds, row.categoryId)
+  const labelIds = normalizeLabelIds(row.labelIds)
   return {
     ...(readAutomationHeaders(row.automationHeaders) ? { automationHeaders: readAutomationHeaders(row.automationHeaders) } : {}),
     id: text('id'), accountId: text('accountId'), folder: String(primary.folder), uid: Number(primary.uid), ...(typeof primary.uidValidity === 'number' ? { uidValidity: primary.uidValidity } : {}),
     memberships: memberships.map((item) => ({ accountId: text('accountId'), folder: String(item.folder), uid: Number(item.uid), ...(typeof item.uidValidity === 'number' ? { uidValidity: item.uidValidity } : {}) })),
     messageId: text('messageId'), from: text('from'), to: text('to'), cc: text('cc'), replyTo: text('replyTo'),
-    ...(categoryIds.length ? { categoryId: categoryIds[0], categoryIds } : {}), isVip: row.isVip === true, isSpam: row.isSpam === true, hasContact: row.hasContact === true,
+    ...(categoryIds.length ? { categoryId: categoryIds[0], categoryIds } : {}), ...(labelIds.length ? { labelIds } : {}), isVip: row.isVip === true, isSpam: row.isSpam === true, hasContact: row.hasContact === true,
     ...(typeof row.contentRevision === 'string' ? { contentRevision: row.contentRevision } : {}),
     subject: text('subject'), date: typeof row.sortDate === 'string' ? row.sortDate : text('date'), snippet: text('snippet'), hasAttachments: row.hasAttachments === true,
     flags: flags(primary),
@@ -84,6 +85,8 @@ export async function queryMessages(scope: EmailStoreContext, input: EmailMessag
         : { or: [{ categoryId: filters.categoryId }, { categoryKeys: { contains: `|${filters.categoryId}|` } }] }
     )
   }
+  // Every label set narrows the list; within one set any of its chosen labels matches.
+  for (const ids of filters.labels ?? []) conditions.push({ or: ids.map((id) => ({ labelKeys: { contains: `|${id}|` } })) })
   if (filters.categoryAccountId) conditions.push({ accountId: filters.categoryAccountId })
   if (input.query?.trim()) conditions.push({ or: ['from', 'to', 'cc', 'subject', 'snippet', 'text', 'html'].map(field => ({ [field]: { contains: input.query!.trim() } })) })
   const stamp = await scope.data.snapshot([
@@ -100,7 +103,7 @@ export async function queryMessages(scope: EmailStoreContext, input: EmailMessag
   }
   const where = { and: conditions }
   const page = await scope.data.dataset(scope.datasets.messages).query({
-    select: ['id', 'accountId', 'messageId', 'from', 'to', 'cc', 'replyTo', 'subject', 'date', 'sortDate', 'snippet', 'hasAttachments', 'categoryId', 'categoryIds', 'isVip', 'isSpam', 'hasContact', 'contentRevision'],
+    select: ['id', 'accountId', 'messageId', 'from', 'to', 'cc', 'replyTo', 'subject', 'date', 'sortDate', 'snippet', 'hasAttachments', 'categoryId', 'categoryIds', 'labelIds', 'isVip', 'isSpam', 'hasContact', 'contentRevision'],
     where, orderBy: [{ field: 'sortDate', direction: 'desc' }, { field: 'id', direction: 'desc' }], limit: input.limit ?? 100, cursor: after
   })
   const members: DatasetRecord[] = []

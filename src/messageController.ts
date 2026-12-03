@@ -92,8 +92,9 @@ export function createMessageController(mail: EmailDriver, ports: MessagePorts) 
     if (selectedMessage && messageKey(selectedMessage) === key) patch.selectedMessage = { ...selectedMessage, flags: changed(selectedMessage.flags, change) }
     if (patch.messages || patch.selectedMessage) ports.set(patch)
   }
+  const queryFilters = (): EmailFilters => { const { labelIds: _picked, ...filters } = ports.snapshot().filters; return { ...filters, ...ports.groupFilters?.() } }
   const messageQuery = (append = false) => ({ accountId: ports.snapshot().selectedAccountId!, view: ports.snapshot().view, folder: ports.snapshot().selectedFolder,
-    accountIds: ports.activeAccountIds(), filters: { ...ports.snapshot().filters, ...ports.groupFilters?.() }, query: ports.snapshot().query, cursor: append ? ports.snapshot().cursor : undefined })
+    accountIds: ports.activeAccountIds(), filters: queryFilters(), query: ports.snapshot().query, cursor: append ? ports.snapshot().cursor : undefined })
   function loadMessages(append = false): Promise<void> {
     const accountIds = ports.activeAccountIds()
     if (!ports.active() || !ports.snapshot().selectedAccountId || !accountIds.length || (append && (!ports.snapshot().cursor || ports.snapshot().loadingMessages))) return Promise.resolve()

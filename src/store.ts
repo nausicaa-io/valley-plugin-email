@@ -4,7 +4,8 @@ import type { ContactDirectoryEntry, ValleyPluginApi } from '@valley/plugin-sdk'
 import { createContactResolution } from './contactResolution'
 import { createEmailProjections } from './projections'
 import { createClassificationQueue, type AccountClassificationScope, type ClassificationProgress } from './classificationQueue'
-import { createSmartGroupsStore, currentGroupFilter, groupFilter, starterGroups, type SmartGroupsStore } from './smartGroups'
+import { createSmartGroupsStore, currentGroupFilter, groupFilter, labelQuery, type SmartGroupsStore } from './smartGroups'
+import { starterGroups, starterLabels } from './groupCatalog'
 import { createVcfContactsStore, type VcfContactsStore } from './vcfContacts'
 import { createSyncController } from './syncController'
 import { createAccountsController } from './accountsController'
@@ -93,6 +94,7 @@ export interface EmailStore {
   selectGroup(accountId: string, groupId: string): Promise<void>
   assignCategory(id: string, categoryId: string | null): Promise<void>
   assignCategories(id: string, categoryIds: string[]): Promise<void>
+  assignLabels(id: string, labelIds: string[]): Promise<void>
   resetCategory(id: string): Promise<void>
   classifyExisting(ids: string[]): Promise<void>
   classifyAccount(accountId: string, scope: AccountClassificationScope): Promise<number>
@@ -189,7 +191,7 @@ function createStore(api: ValleyPluginApi): EmailStore {
   const messagesController = createMessageController(mail, {
     snapshot: () => state, active: () => !disposed, activeAccountIds, set, report, updateTitle, pushHistory: () => mailboxController.pushHistory(), resolveContacts,
     removeFromHistory: (key) => mailboxController.removeFromHistory(key),
-    groupFilters: () => { const value = state.group ? groupFilter(smartGroups.get(), state.group.accountId, state.group.groupId) : {}; return value.categoryIds ? value : {} }
+    groupFilters: () => { const value = state.group ? groupFilter(smartGroups.get(), state.group.accountId, state.group.groupId) : {}; const labels = labelQuery(smartGroups.get(), state.filters.labelIds); return { ...(value.categoryIds ? value : {}), ...(labels ? { labels } : {}) } }
   })
   const { loadMessages, openMessage, act } = messagesController
   const accountsController = createAccountsController(api, {
@@ -228,11 +230,11 @@ function createStore(api: ValleyPluginApi): EmailStore {
   const draftController = createDraftController(api, {
     snapshot: () => state, active: () => !disposed, set, report, updateTitle, resolveContacts, release: releaseComposeTab,
     invalidateMessages: () => { messagesController.invalidateMessages() }, refreshMessages: () => loadMessages(),
-    sent: (draft) => { if (drafts.draft === draft) drafts.draft = null }
+    sent: (draft) => { if (drafts.draft === draft) drafts.draft = null; if (draft.inReplyTo) void classification.replied(draft.accountId, draft.inReplyTo).catch(report) }
   }, drafts, mail)
   const { startCompose, updateDraft, saveDraft, cancelCompose, closeCompose, revertCompose, send } = draftController
   let accountsLoaded!: () => void
-  const smartGroups = createSmartGroupsStore(api, () => state.accounts, new Promise<void>(resolve => { accountsLoaded = resolve }), () => starterGroups(key => uiText(key)))
+  const smartGroups = createSmartGroupsStore(api, () => state.accounts, new Promise<void>(resolve => { accountsLoaded = resolve }), () => starterGroups(uiText), () => starterLabels(uiText))
   const classification = createClassificationQueue(api, smartGroups, classification => set({ classification }), async () => { messagesController.invalidateMessages(); await loadMessages() }, vcfContacts)
   const setFilters = (filters: EmailFilters): void => { messagesController.invalidateMessages(); set({ filters, messages: [], cursor: undefined }); void api.settings.set('filters', filters).catch(report); void loadMessages() }
   // Saved group filters follow the groups: a removed group or a stale subtree never leaves the list filtered on ids that match nothing.
@@ -282,7 +284,7 @@ function createStore(api: ValleyPluginApi): EmailStore {
     setQuery,
     setFilters,
     selectGroup: (accountId, groupId) => selectView('recent', state.selectedFolder, { accountId, groupId }),
-    assignCategory: (id, categoryId) => classification.assign(id, categoryId), assignCategories: (id, categoryIds) => classification.assignCategories(id, categoryIds), resetCategory: classification.reset, classifyExisting: ids => classification.enqueue(ids), classifyAccount: (accountId, scope) => classification.enqueueAccount(accountId, scope),
+    assignCategory: (id, categoryId) => classification.assign(id, categoryId), assignCategories: (id, categoryIds) => classification.assignCategories(id, categoryIds), assignLabels: (id, labelIds) => classification.assignLabels(id, labelIds), resetCategory: classification.reset, classifyExisting: ids => classification.enqueue(ids), classifyAccount: (accountId, scope) => classification.enqueueAccount(accountId, scope),
     classifyAllAccounts: async (scope) => {
       let total = 0
       for (const account of state.accounts) total += await classification.enqueueAccount(account.id, scope)

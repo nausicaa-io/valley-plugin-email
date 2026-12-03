@@ -1,8 +1,8 @@
 import { CONTACTS_DIRECTORY_V1, type ContactDirectoryEntry, type ValleyPluginApi } from '@valley/plugin-sdk'
 import type { DatasetPage, DatasetRecord, DatasetWhere } from '@valley/plugin-sdk/datasets'
 import { digest } from './backend/identity'
-import { MAX_GROUPS_PER_MESSAGE, messageCategoryProjection, normalizeCategoryIds } from './backend/categories'
-import { accountRevision, decideSmartGroup, descendantIds, hasRules, resolveClassifierModel, senderAddress, type SmartGroupsConfig, type SmartGroupsStore } from './smartGroups'
+import { MAX_GROUPS_PER_MESSAGE, messageCategoryProjection, normalizeCategoryIds, normalizeLabelIds } from './backend/categories'
+import { accountRevision, assignableLabels, decideLabels, decideSmartGroup, descendantIds, hasRules, resolveClassifierModel, senderAddress, type SmartGroupsConfig, type SmartGroupsStore } from './smartGroups'
 import { formatVcfContactForAi, type VcfContactsStore } from './vcfContacts'
 
 export interface ClassificationProgress { pending: number; completed: number; failed: number; paused?: 'unavailable' | 'rate-limited'; error?: string }
@@ -111,15 +111,17 @@ export function createClassificationQueue(
     await smartGroups.ready
     const settings = smartGroups.get(), account = settings.accounts[accountId]
     const groups = settings.enabled ? account?.groups ?? [] : []
-    const model = groups.length ? await resolveClassifierModel(api, settings) : undefined
-    const revision = groups.length ? await accountRevision(model, account!, settings.multiGroup) : 'inactive'
+    const labels = settings.enabled && settings.labels ? account?.labels ?? [] : []
+    const sorts = groups.length > 0 || labels.length > 0
+    const model = sorts ? await resolveClassifierModel(api, settings) : undefined
+    const revision = sorts ? await accountRevision(model, { groups, labels }, settings.multiGroup) : 'inactive'
     const key = { id: `${configurationKey}:${accountId}` }
     const current = await assignments.read(key)
     if (current.value?.configurationRevision !== revision) {
       try { await assignments.upsert({ ...key, categoryId: null, categoryIds: null, manual: false, contentRevision: null, configurationRevision: revision, revision: Number(current.value?.revision ?? 0) + 1 }, { expected: [{ dataset: 'assignments', key, revision: current.revision }] }) }
       catch (reason) { if ((reason as { code?: string }).code !== 'conflict' || (await assignments.get(key))?.configurationRevision !== revision) throw reason }
     }
-    return { groups, model, multiGroup: settings.multiGroup, revision, usable: groups.length > 0 && (Boolean(model) || hasRules(groups)), marker: await assignments.read(key), key }
+    return { groups, labels, model, multiGroup: settings.multiGroup, revision, usable: sorts && (Boolean(model) || hasRules([...groups, ...labels])), marker: await assignments.read(key), key }
   }
   const resolveSenderInfo = async (sender: string): Promise<{ contactIds: Set<string>; aiContact?: Record<string, unknown> }> => {
     const ids = new Set<string>()
@@ -150,6 +152,8 @@ export function createClassificationQueue(
     }
     return { contactIds: ids, aiContact }
   }
+  // Groups and labels the user set stay; a message is settled once nothing is left to decide.
+  const settled = (assignment: DatasetRecord | null | undefined, labels: readonly unknown[]): boolean => assignment?.manual === true && (!labels.length || assignment.labelsManual === true)
   const report = async () => {
     if (disposed) return
     const rows = await jobs.aggregate({ groupBy: ['status'], metrics: { count: { operation: 'count' } } })
@@ -172,7 +176,7 @@ export function createClassificationQueue(
       const config = await serialize(() => configuration(accountId))
       const assignment = await assignments.read({ id: messageId })
       const message = await messages.get({ id: messageId })
-      if (!message || assignment.value?.manual || !config.usable || config.revision !== job.configurationRevision || message.contentRevision !== job.contentRevision) {
+      if (!message || settled(assignment.value, config.labels) || !config.usable || config.revision !== job.configurationRevision || message.contentRevision !== job.contentRevision) {
         await jobs.update({ id }, { status: 'cancelled' }); return
       }
       const claimed = await jobs.read({ id })
@@ -183,26 +187,28 @@ export function createClassificationQueue(
       const { contactIds, aiContact } = await resolveSenderInfo(sender)
       const input = buildClassificationInput(message, sender, aiContact)
       const model = config.model
-      const result = await decideSmartGroup(
-        config.groups,
-        { sender, contactIds },
-        model ? categories => api.ai.classify({ ...model, requestId, input, categories }) : undefined,
-        { multiGroup: config.multiGroup, maxGroups: MAX_GROUPS_PER_MESSAGE }
-      )
+      const classify = model ? (categories: { id: string; description: string }[]) => api.ai.classify({ ...model, requestId, input, categories }) : undefined
+      const keepGroups = assignment.value?.manual === true
+      const keepLabels = !config.labels.length || assignment.value?.labelsManual === true
+      const result = keepGroups ? null : await decideSmartGroup(config.groups, { sender, contactIds }, classify, { multiGroup: config.multiGroup, maxGroups: MAX_GROUPS_PER_MESSAGE })
+      const labelled = keepLabels || result?.status === 'paused' || disposed || stopped ? null : await decideLabels(config.labels, { sender, contactIds }, classify)
       if (disposed || stopped) { await jobs.update({ id }, { status: 'cancelled' }); return }
-      if (result.status === 'paused') {
-        paused = result.reason
+      const pause = result?.status === 'paused' ? result : labelled?.status === 'paused' ? labelled : null
+      if (pause) {
+        paused = pause.reason
         await jobs.update({ id }, { status: 'queued', requestId: null })
-        schedule(result.retryAt); return
+        schedule(pause.retryAt); return
       }
+      const decided = result?.status === 'decided' ? result : null
       const latest = await serialize(() => configuration(accountId))
       if (latest.revision !== config.revision) { await jobs.update({ id }, { status: 'cancelled' }); return }
       const currentJob = await jobs.read({ id })
       const currentMessage = await messages.get({ id: messageId })
       if (currentJob.value?.status !== 'running' || currentJob.value.requestId !== requestId || currentMessage?.contentRevision !== job.contentRevision) return
-      const assignedIds = normalizeCategoryIds(result.categoryIds, result.categoryId)
+      const assignedIds = decided ? normalizeCategoryIds(decided.categoryIds, decided.categoryId) : normalizeCategoryIds(assignment.value?.categoryIds, assignment.value?.categoryId)
+      const labelIds = labelled?.status === 'decided' ? labelled.labelIds : normalizeLabelIds(assignment.value?.labelIds)
       await api.data.transaction([
-        { operation: 'upsert', dataset: 'assignments', values: { id: messageId, categoryId: assignedIds[0] ?? null, categoryIds: assignedIds.length ? assignedIds : null, confidence: result.confidence, source: result.source, bestCategoryId: result.best?.categoryId ?? null, bestConfidence: result.best?.confidence ?? null, manual: false, contentRevision: job.contentRevision, configurationRevision: config.revision, revision: Number(assignment.value?.revision ?? 0) + 1 } },
+        { operation: 'upsert', dataset: 'assignments', values: { id: messageId, categoryId: assignedIds[0] ?? null, categoryIds: assignedIds.length ? assignedIds : null, confidence: decided?.confidence ?? null, source: decided ? decided.source : assignment.value?.source ?? null, bestCategoryId: decided?.best?.categoryId ?? null, bestConfidence: decided?.best?.confidence ?? null, manual: keepGroups, labelIds: labelIds.length ? labelIds : null, labelsManual: assignment.value?.labelsManual === true, contentRevision: job.contentRevision, configurationRevision: config.revision, revision: Number(assignment.value?.revision ?? 0) + 1 } },
         { operation: 'update', dataset: 'classification_jobs', key: { id }, values: { status: 'completed', requestId: null } }
       ], { expected: [{ dataset: 'classification_jobs', key: { id }, revision: currentJob.revision }, { dataset: 'assignments', key: { id: messageId }, revision: assignment.revision }, { dataset: 'assignments', key: config.key, revision: config.marker.revision }] })
       await project(messageId)
@@ -237,14 +243,14 @@ export function createClassificationQueue(
       // A message whose body download was deferred (F2) is sorted by its headers and the text it has; one that could not be
       // downloaded at all has no sender and stays unsorted.
       const page = await messages.query({ where: { id: { in: selected.slice(offset, offset + 100) }, or: [{ complete: true }, { from: { gt: '' } }], ...(automatic ? { isSpam: false, exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { folder: 'INBOX', excluded: false, spam: false } } } : {}) }, select: ['id', 'accountId', 'contentRevision'], limit: 100 })
-      const manual = await assignments.query({ where: { id: { in: page.rows.map(row => String(row.id)) }, manual: true }, select: ['id'], limit: 100 })
+      const manual = await assignments.query({ where: { id: { in: page.rows.map(row => String(row.id)) }, manual: true }, select: ['id', 'manual', 'labelsManual'], limit: 100 })
       const candidates: DatasetRecord[] = []
       for (const message of page.rows) {
         const messageId = String(message.id), accountId = String(message.accountId)
-        if (!message.contentRevision || !messageId.startsWith('v1:') || manual.rows.some(row => row.id === messageId)) continue
+        if (!message.contentRevision || !messageId.startsWith('v1:') ) continue
         if (!configurations.has(accountId)) configurations.set(accountId, await configuration(accountId))
         const config = configurations.get(accountId)!
-        if (!config.usable) continue
+        if (!config.usable || settled(manual.rows.find(row => row.id === messageId), config.labels)) continue
         const id = await digest(JSON.stringify([messageId, message.contentRevision, config.revision]))
         candidates.push({ id, messageId, accountId, contentRevision: message.contentRevision, configurationRevision: config.revision, status: 'queued', automatic, createdAt: new Date().toISOString(), startedAt: null, requestId: null, error: null })
       }
@@ -281,7 +287,7 @@ export function createClassificationQueue(
     const where: DatasetWhere = {
       accountId,
       isSpam: false,
-      ...(scope !== 'reclassify' ? { categoryId: { isNull: true } } : {}),
+      ...(scope !== 'reclassify' ? config.labels.length ? { or: [{ categoryId: { isNull: true } }, { labelKeys: { isNull: true } }] } : { categoryId: { isNull: true } } : {}),
       ...(scope === 'inbox-ungrouped'
         ? { exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { folder: 'INBOX', excluded: false, spam: false } } }
         : { exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { excluded: false, spam: false } } })
@@ -307,8 +313,8 @@ export function createClassificationQueue(
     const manualIds = new Set<string>()
     for (let offset = 0; offset < collected.length; offset += 200) {
       const batch = collected.slice(offset, offset + 200).map((item) => item.id)
-      const manual = await assignments.query({ where: { id: { in: batch }, manual: true }, select: ['id'], limit: 200 })
-      for (const row of manual.rows) if (typeof row.id === 'string') manualIds.add(row.id)
+      const manual = await assignments.query({ where: { id: { in: batch }, manual: true }, select: ['id', 'manual', 'labelsManual'], limit: 200 })
+      for (const row of manual.rows) if (typeof row.id === 'string' && settled(row, config.labels)) manualIds.add(row.id)
     }
     const eligible = collected.filter((item) => !manualIds.has(item.id))
     if (!eligible.length) return 0
@@ -349,10 +355,11 @@ export function createClassificationQueue(
     const open = ids.filter(id => !decided.rows.some(row => row.id === id))
     if (open.length) await enqueue(open, true)
   }
-  const assignCategories = (id: string, categoryIds: string[], manual = true) => serialize(async () => {
+  const assignCategories = (id: string, categoryIds: string[], manual = true, resetLabels = false) => serialize(async () => {
     const current = await assignments.read({ id })
     const message = await messages.get({ id })
     const clean = normalizeCategoryIds(categoryIds)
+    const labelIds = resetLabels ? [] : normalizeLabelIds(current.value?.labelIds)
     await assignments.upsert({
       id,
       categoryId: clean[0] ?? null,
@@ -362,12 +369,39 @@ export function createClassificationQueue(
       source: manual ? 'manual' : null,
       bestCategoryId: null,
       bestConfidence: null,
+      labelIds: labelIds.length ? labelIds : null,
+      labelsManual: !resetLabels && current.value?.labelsManual === true,
       contentRevision: message?.contentRevision ?? null,
       configurationRevision: null,
       revision: Number(current.value?.revision ?? 0) + 1
     })
     await project(id)
   })
+  const assignLabels = (id: string, labelIds: string[]) => serialize(async () => {
+    const current = await assignments.read({ id })
+    const message = await messages.get({ id })
+    const clean = normalizeLabelIds(labelIds)
+    await assignments.upsert({
+      ...(current.value ?? { categoryId: null, categoryIds: null, manual: false, confidence: null, source: null, bestCategoryId: null, bestConfidence: null, contentRevision: message?.contentRevision ?? null, configurationRevision: null }),
+      id,
+      labelIds: clean.length ? clean : null,
+      labelsManual: true,
+      revision: Number(current.value?.revision ?? 0) + 1
+    })
+    await project(id)
+  })
+  // An answered message no longer carries the labels that wait for the answer.
+  const replied = async (accountId: string, messageId: string): Promise<void> => {
+    await smartGroups.ready
+    const { enabled, labels, accounts } = smartGroups.get()
+    const cleared = new Set(enabled && labels ? assignableLabels(accounts[accountId]?.labels ?? []).filter(label => label.clearOnReply).map(label => label.id) : [])
+    if (!cleared.size) return
+    const page = await messages.query({ where: { accountId, messageId, labelKeys: { isNull: false } }, select: ['id', 'labelIds'], limit: 20 })
+    for (const row of page.rows) {
+      const current = normalizeLabelIds(row.labelIds), kept = current.filter(id => !cleared.has(id))
+      if (kept.length !== current.length) await assignLabels(String(row.id), kept)
+    }
+  }
   const assign = (id: string, categoryId: string | null, manual = true) => assignCategories(id, categoryId ? [categoryId] : [], manual)
   const recover = async () => {
     for (;;) {
@@ -381,7 +415,7 @@ export function createClassificationQueue(
   }
   const startup = recover().catch(reason => { error = String(reason); void report() })
   // A removed group leaves no messages on its id: they go back to ungrouped (also manual ones) and can be sorted again.
-  const groupIds = (config: SmartGroupsConfig): Map<string, Set<string>> => new Map(Object.entries(config.accounts).map(([accountId, account]) => [accountId, new Set((account?.groups ?? []).flatMap(descendantIds))]))
+  const groupIds = (config: SmartGroupsConfig): Map<string, Set<string>> => new Map(Object.entries(config.accounts).map(([accountId, account]) => [accountId, new Set([...account?.groups ?? [], ...account?.labels ?? []].flatMap(descendantIds))]))
   let known: Map<string, Set<string>> | undefined
   const forget = (accountId: string, removed: string[]) => serialize(async () => {
     const removedSet = new Set(removed)
@@ -389,11 +423,11 @@ export function createClassificationQueue(
       accountId,
       or: [
         { categoryId: { in: removed } },
-        ...removed.slice(0, 100).map((id) => ({ categoryKeys: { contains: `|${id}|` } }))
+        ...removed.slice(0, 100).flatMap((id) => [{ categoryKeys: { contains: `|${id}|` } }, { labelKeys: { contains: `|${id}|` } }])
       ]
     }
     for (;;) {
-      const page = await messages.query({ where, select: ['id', 'categoryId', 'categoryIds'], limit: 200 })
+      const page = await messages.query({ where, select: ['id', 'categoryId', 'categoryIds', 'labelIds'], limit: 200 })
       const rows = page.rows
       if (!rows.length) break
       const ids = rows.map((row) => String(row.id))
@@ -404,12 +438,17 @@ export function createClassificationQueue(
         const assignmentRow = existingAssignments.get(id)
         const currentIds = normalizeCategoryIds(assignmentRow?.categoryIds ?? row.categoryIds, assignmentRow?.categoryId ?? row.categoryId)
         const remaining = currentIds.filter((groupId) => !removedSet.has(groupId))
+        const currentLabels = normalizeLabelIds(assignmentRow?.labelIds ?? row.labelIds)
+        const labelIds = currentLabels.filter((labelId) => !removedSet.has(labelId))
         if (assignmentRow) {
-          if (remaining.length) {
+          if (remaining.length === currentIds.length) {
+            await assignments.upsert({ ...assignmentRow, labelIds: labelIds.length ? labelIds : null, revision: Number(assignmentRow.revision ?? 0) + 1 })
+          } else if (remaining.length) {
             await assignments.upsert({
               ...assignmentRow,
               categoryId: remaining[0],
               categoryIds: remaining,
+              labelIds: labelIds.length ? labelIds : null,
               revision: Number(assignmentRow.revision ?? 0) + 1
             })
           } else {
@@ -423,11 +462,12 @@ export function createClassificationQueue(
               bestCategoryId: null,
               bestConfidence: null,
               configurationRevision: null,
+              labelIds: labelIds.length ? labelIds : null,
               revision: Number(assignmentRow.revision ?? 0) + 1
             })
           }
         }
-        messageUpdates.push({ key: { id }, values: messageCategoryProjection({ categoryIds: remaining }) })
+        messageUpdates.push({ key: { id }, values: messageCategoryProjection({ categoryIds: remaining, labelIds }) })
       }
       if (messageUpdates.length) await messages.updateMany(messageUpdates)
       if (rows.length < 200) break
@@ -450,8 +490,8 @@ export function createClassificationQueue(
   watchGroups()
   const offGroups = smartGroups.subscribe(watchGroups)
   return {
-    enqueue, enqueueRecent, enqueueAccount, assign, assignCategories,
-    reset: async (id: string) => { await assign(id, null, false); const stale = await jobs.query({ where: { messageId: id, status: { notIn: ['running', 'queued'] } }, limit: 1000 }); if (stale.rows.length) await jobs.updateMany(stale.rows.map(row => ({ key: { id: String(row.id) }, values: { status: 'queued', error: null } }))); await enqueue([id]); void pump() },
+    enqueue, enqueueRecent, enqueueAccount, assign, assignCategories, assignLabels, replied,
+    reset: async (id: string) => { await assignCategories(id, [], false, true); const stale = await jobs.query({ where: { messageId: id, status: { notIn: ['running', 'queued'] } }, limit: 1000 }); if (stale.rows.length) await jobs.updateMany(stale.rows.map(row => ({ key: { id: String(row.id) }, values: { status: 'queued', error: null } }))); await enqueue([id]); void pump() },
     retry: () => { paused = undefined; error = undefined; stopped = false; if (timer) clearTimeout(timer); void pump() },
     cancel: async () => {
       stopped = true; if (timer) clearTimeout(timer)

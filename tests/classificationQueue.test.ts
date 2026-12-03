@@ -45,6 +45,48 @@ describe('durable classification queue', () => {
     expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', manual: true, bestCategoryId: null, bestConfidence: null })
   })
 
+  const label = (id: string, extra = {}) => ({ id, name: id, decision: `${id} mail`, threshold: 60, rules: [], children: [], ...extra })
+  async function withLabels(count = 1) {
+    const context = await setup(count)
+    await context.groups.ready
+    await context.groups.update(config => { config.labels = true; config.accounts.forest.labels = [label('reply', { decision: '', children: [label('needs', { clearOnReply: true }), label('waiting')] })] })
+    context.mock.api.ai.classify = vi.fn(async ({ categories }) => categories.some((category: { id: string }) => category.id === 'canopy') ? answer
+      : { ...answer, categoryId: 'needs', probabilities: { needs: 0.9, waiting: 0.1, uncategorized: 0 } }) as typeof context.mock.api.ai.classify
+    return context
+  }
+
+  it('stores labels beside the groups and clears the waiting ones when the message is answered', async () => {
+    const { mock, queue, ids } = await withLabels()
+    await queue.enqueue(ids, true)
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', manual: false, labelIds: ['needs'], labelsManual: false }))
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('messages').get({ id: ids[0] })).toMatchObject({ categoryKeys: '|canopy|', labelIds: ['needs'], labelKeys: '|needs|' }))
+    await queue.replied('forest', '<fern-0@example.test>')
+    expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', categoryIds: ['canopy'], labelIds: null, labelsManual: true })
+    expect(await mock.api.data.dataset('messages').get({ id: ids[0] })).toMatchObject({ categoryKeys: '|canopy|', labelKeys: null })
+  })
+
+  it('keeps labels through a manual group and groups through a manual label, and still labels manually grouped mail', async () => {
+    const { mock, queue, ids } = await withLabels(2)
+    await queue.assignLabels(ids[0], ['waiting'])
+    await queue.assign(ids[0], 'canopy')
+    expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', manual: true, labelIds: ['waiting'], labelsManual: true })
+    await queue.assign(ids[1], null)
+    await queue.enqueue(ids, true)
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: ids[1] })).toMatchObject({ categoryId: null, manual: true, labelIds: ['needs'], labelsManual: false }))
+    expect(await mock.api.data.dataset('classification_jobs').count()).toBe(1)
+    await queue.reset(ids[0])
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', manual: false, labelIds: ['needs'], labelsManual: false }))
+  })
+
+  it('takes a removed label off every message and leaves its groups alone', async () => {
+    const { mock, queue, ids, groups } = await withLabels()
+    await queue.enqueue(ids, true)
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ labelIds: ['needs'] }))
+    await groups.update(config => { config.accounts.forest.labels![0].children.shift() })
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject({ categoryId: 'canopy', confidence: 1, labelIds: null }))
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('messages').get({ id: ids[0] })).toMatchObject({ categoryKeys: '|canopy|', labelKeys: null }))
+  })
+
   it('sorts new Inbox mail after a sync even when it was already read, and leaves older or decided mail alone', async () => {
     const { mock, queue } = await setup(0)
     mock.api.ai.classify = vi.fn(async () => answer)

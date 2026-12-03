@@ -1,12 +1,13 @@
 import { EmailFilterControls, ClassificationStatus, useSmartGroups } from './Organization'
-import { countGroupedMessages, findGroupPath, flattenGroups, groupDisplayColor, groupDisplayIcon, normalizeCategoryIds } from './smartGroups'
+import { assignableLabels, countGroupedMessages, countLabelledMessages, findGroupPath, groupDisplayColor, groupDisplayIcon, labelChoices, normalizeCategoryIds, normalizeLabelIds } from './smartGroups'
+import { GroupTree } from './GroupTree'
 import { paletteCssAlpha, paletteCssValue } from '@valley/plugin-sdk/palette'
 import { React, api, opensInNewTab } from './runtime'
 import type { EmailAccount, EmailMailbox } from './mailTypes'
 import type { EmailMailboxView } from './mailTypes'
 import { useEmail } from './hooks'
 import { ErrorNotice } from './Notice'
-import { Archive, ChevronDown, EyeOff, Flag, Google, Inbox, Mail, Microsoft, Plus, Reload, Search, Send, Trash, Paperclip, Filter } from './icons'
+import { Archive, ChevronDown, EyeOff, Flag, Google, Inbox, Mail, Microsoft, Plus, Reload, Search, Send, Trash, Paperclip, Filter, X } from './icons'
 import { EmailGroupIcon } from './emailIcons'
 import type { SmartGroup, SmartGroupsConfig } from './smartGroups'
 import type { EmailMessageSummary } from './mailTypes'
@@ -81,12 +82,14 @@ const CARD_PITCH = 97
 const TAGGED_CARD_PITCH = 123
 
 /** The tags a message card shows under its preview: its smart groups (with icons and colours), flagged and attachments. */
-function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): { key: string; label: string; icon?: React.ReactElement; primary?: boolean; color?: string; tone?: string }[] {
+function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): { key: string; label: string; icon?: React.ReactElement; primary?: boolean; pill?: boolean; color?: string; tone?: string }[] {
   const accountGroups = config.enabled ? config.accounts[message.accountId]?.groups ?? [] : []
   const ids = config.enabled ? normalizeCategoryIds(message.categoryIds, message.categoryId) : []
   const matched = ids
     .map((id) => ({ id, path: findGroupPath(accountGroups, id) }))
     .filter((entry): entry is { id: string; path: SmartGroup[] } => Boolean(entry.path?.length))
+  const labelIds = config.enabled && config.labels ? normalizeLabelIds(message.labelIds) : []
+  const labels = labelIds.length ? assignableLabels(config.accounts[message.accountId]?.labels ?? []).filter((label) => labelIds.includes(label.id)) : []
   return [
     ...matched.map(({ id, path }) => {
       const leaf = path[path.length - 1]
@@ -98,6 +101,7 @@ function messageTags(message: EmailMessageSummary, config: SmartGroupsConfig): {
         color: groupDisplayColor(leaf)
       }
     }),
+    ...labels.map((label) => ({ key: `label:${label.id}`, label: label.name || '…', icon: <EmailGroupIcon icon={groupDisplayIcon(label)} />, pill: true, color: groupDisplayColor(label) })),
     ...(message.flags.includes('\\Flagged') ? [{ key: 'flagged', tone: 'flagged', label: uiText('auto.f8db8a172be6'), icon: <Flag filled /> }] : []),
     ...(message.hasAttachments ? [{ key: 'attachments', label: uiText('email.attachments'), icon: <Paperclip /> }] : [])
   ]
@@ -166,14 +170,8 @@ const GroupOptions: React.FC<{ close(): void }> = ({ close }) => {
     <div className="email-popover-separator" /><div className="email-popover-label">{uiText('email.smartGroups.groups')}</div>
     {accounts.map((account) => <div key={account.id} role="group" aria-label={account.displayName || account.address}>
       {accounts.length > 1 && <div className="email-popover-sublabel">{account.displayName || account.address}</div>}
-      {flattenGroups(config.accounts[account.id].groups).map((entry) => {
-        const active = snap.group?.accountId === account.id && snap.group.groupId === entry.group.id
-        const count = counts[account.id]?.[entry.group.id] ?? 0
-        return <button key={entry.group.id} role="menuitemradio" aria-checked={active} className={`email-account-option email-group-option${active ? ' selected' : ''}`} style={{ paddingInlineStart: 8 + entry.depth * 16 }}
-          onClick={() => { void store.selectGroup(account.id, entry.group.id); close() }}>
-          <span className="email-account-check">{active ? '✓' : ''}</span><EmailGroupIcon icon={groupDisplayIcon(entry.group)} color={groupDisplayColor(entry.group)} /><span className="email-row-label">{entry.group.name || '…'}</span><small>{count}</small>
-        </button>
-      })}
+      <GroupTree id={`mailbox:${account.id}`} groups={config.accounts[account.id].groups} role="menuitemradio" selected={snap.group?.accountId === account.id ? [snap.group.groupId] : []} counts={counts[account.id]} hideEmpty
+        label={uiText('email.smartGroups.groupsFor', { account: account.displayName || account.address })} onPick={(groupId) => { void store.selectGroup(account.id, groupId); close() }} />
     </div>)}
   </>
 }
@@ -252,7 +250,7 @@ export const MailboxControls: React.FC<{ compact?: boolean; title?: string }> = 
     onKeyDown={event => {
       if (event.key === 'Escape') { event.stopPropagation(); close(); return }
       if (expanded === 'filters' || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-      const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+      const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled):not([data-fold])')]
       if (!options.length) return
       event.preventDefault()
       const current = options.indexOf(event.target as HTMLButtonElement)
@@ -268,6 +266,36 @@ export const MailboxControls: React.FC<{ compact?: boolean; title?: string }> = 
     {options}
   </div><ClassificationStatus /></>
   return <><div ref={bar} className="email-mailbox-controls" {...barEvents}>{accountSelector}{folderSelector}{actions}</div>{options}<ClassificationStatus /></>
+}
+
+/** The labels found in the open mailbox as filters: picking one shows only mail with it; labels of different sets narrow each other. */
+const LabelBar: React.FC = () => {
+  const { store, snap } = useEmail()
+  const config = useSmartGroups()
+  const accountIds = snap.selectedAccountIds.length ? snap.selectedAccountIds : snap.accounts.map((account) => account.id)
+  const accountKey = accountIds.join('\u0000')
+  const choices = React.useMemo(() => labelChoices(config, accountKey ? accountKey.split('\u0000') : []), [config, accountKey])
+  const [counts, setCounts] = React.useState<Record<string, number>>({})
+  const any = choices.length > 0
+  React.useEffect(() => {
+    if (!any) return
+    let active = true, timer: ReturnType<typeof setTimeout> | undefined
+    const load = (): void => { timer = undefined; void countLabelledMessages(api, accountKey.split('\u0000'), { view: snap.view, folder: snap.selectedFolder }).then((next) => { if (active) setCounts(next) }, () => {}) }
+    load()
+    const off = api.data.dataset('messages').subscribe(() => { timer ??= setTimeout(load, 150) })
+    return () => { active = false; if (timer) clearTimeout(timer); off() }
+  }, [any, accountKey, snap.view, snap.selectedFolder])
+  const picked = snap.filters.labelIds ?? []
+  const shown = choices.map((choice) => ({ ...choice, count: choice.ids.reduce((sum, id) => sum + (counts[id] ?? 0), 0), active: choice.ids.some((id) => picked.includes(id)) })).filter((choice) => choice.count > 0 || choice.active)
+  if (!shown.length) return null
+  const set = (labelIds: string[]): void => { const { labelIds: _previous, ...filters } = snap.filters; store.setFilters(labelIds.length ? { ...filters, labelIds } : filters) }
+  return <div className="email-label-bar" role="group" aria-label={uiText('email.smartGroups.filterByLabel')}>
+    {shown.map((choice) => <button key={choice.key} type="button" aria-pressed={choice.active} className="email-label-chip" style={{ '--email-group-color': paletteCssValue(choice.color) } as React.CSSProperties}
+      title={uiText('email.smartGroups.messagesWithLabel', { count: choice.count })} onClick={() => set(choice.active ? picked.filter((id) => !choice.ids.includes(id)) : [...picked, ...choice.ids])}>
+      <EmailGroupIcon icon={choice.icon} /><span>{choice.name}</span><small>{choice.count}</small>
+    </button>)}
+    {picked.length > 0 && <button type="button" className="email-icon-btn email-label-clear" aria-label={uiText('email.smartGroups.clearLabels')} title={uiText('email.smartGroups.clearLabels')} onClick={() => set([])}><X /></button>}
+  </div>
 }
 
 export const Panel: React.FC = () => {
@@ -299,8 +327,12 @@ export const Panel: React.FC = () => {
   const draft = showsDraft(snap) ? snap.compose : null
   const config = useSmartGroups()
   const tags = React.useMemo(() => snap.messages.map((message) => messageTags(message, config)), [snap.messages, config])
-  // Measured pitch of each rendered card by message id: wrapped tag lines make cards taller than the estimate.
-  const [heights, setHeights] = React.useState<Record<string, number>>({})
+  // Measured pitch of each rendered card by message id: wrapped tag lines make cards taller than the estimate. The measurements
+  // live outside React state: an observer's update still waiting while the mail list renders would make React replay a state
+  // updater into a new object on every pass, and measuring after every pass would then never settle.
+  const measured = React.useRef<Record<string, number>>({})
+  const [, remeasured] = React.useReducer((count: number) => count + 1, 0)
+  const heights = measured.current
   React.useLayoutEffect(() => {
     const element = list.current
     const view = element?.ownerDocument.defaultView
@@ -309,7 +341,9 @@ export const Panel: React.FC = () => {
     const measure = (): void => {
       const next: Record<string, number> = {}
       for (const slot of slots()) if (slot.offsetHeight && slot.dataset.messageId) next[slot.dataset.messageId] = slot.offsetHeight
-      setHeights(current => Object.entries(next).some(([id, height]) => current[id] !== height) ? { ...current, ...next } : current)
+      if (!Object.entries(next).some(([id, height]) => measured.current[id] !== height)) return
+      measured.current = { ...measured.current, ...next }
+      remeasured()
     }
     measure()
     const observer = typeof view.ResizeObserver === 'function' ? new view.ResizeObserver(measure) : null
@@ -342,6 +376,7 @@ export const Panel: React.FC = () => {
         <div className="search-field-row">
           <label className="email-search search-field"><Search className="search-field-icon" /><input className="search-field-input" value={snap.query} aria-label={uiText('email.search')} onChange={(event) => store.setQuery(event.target.value)} placeholder={uiText('email.search')} /></label>
         </div>
+        <LabelBar />
         <div className="email-list-status"><span>{uiText('email.cachedMail')}</span><span>{snap.loadingMessages ? uiText('auto.33ce417454bf') : `${snap.messages.length}${snap.cursor ? '+' : ''}`}</span></div>
         <div ref={list} className="email-message-list" aria-busy={snap.loadingMessages}>
           {draft && <DraftEntry draft={draft} />}
@@ -371,7 +406,7 @@ export const Panel: React.FC = () => {
                     <time title={formatEmailTimestamp(message.date, dateFormat, timeFormat, api.ui.language(), true)}>{formatEmailListDate(message.date, dateFormat, api.ui.language())}</time></div>
                   <div className="email-message-subject">{message.subject || uiText('email.noSubject')}</div>
                   <div className="email-message-snippet">{message.snippet}</div>
-                  {messageTagList.length > 0 && <div className="email-message-tags">{messageTagList.map((tag) => <span key={tag.key} className={`email-tag${tag.primary ? ' primary' : ''}${tag.color ? ' colored' : ''}${tag.tone ? ` ${tag.tone}` : ''}`} style={tag.color ? { background: paletteCssAlpha(tag.color, 18), color: paletteCssValue(tag.color) } : undefined} title={tag.label}>
+                  {messageTagList.length > 0 && <div className="email-message-tags">{messageTagList.map((tag) => <span key={tag.key} className={`email-tag${tag.primary ? ' primary' : ''}${tag.pill ? ' pill' : ''}${tag.color ? ' colored' : ''}${tag.tone ? ` ${tag.tone}` : ''}`} style={tag.color ? { background: paletteCssAlpha(tag.color, 18), color: paletteCssValue(tag.color) } : undefined} title={tag.label}>
                     {tag.icon}<span>{tag.label}</span>
                   </span>)}</div>}
                 </div>

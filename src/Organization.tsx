@@ -5,7 +5,8 @@ import { useEmail } from './hooks'
 import { uiText } from './localization'
 import { Plus, Reload, X } from './icons'
 import { EmailGroupIcon } from './emailIcons'
-import { findGroupPath, flattenGroups, groupDisplayColor, groupDisplayIcon, groupFilter, MAX_GROUPS_PER_MESSAGE, normalizeCategoryIds, type SmartGroup, type SmartGroupsConfig } from './smartGroups'
+import { GroupTree } from './GroupTree'
+import { assignableLabels, findGroupPath, flattenGroups, groupDisplayColor, groupDisplayIcon, groupFilter, MAX_GROUPS_PER_MESSAGE, MAX_LABELS_PER_MESSAGE, normalizeCategoryIds, normalizeLabelIds, senderAddress, SMART_GROUP_LIMITS, updateGroup, type SmartGroup, type SmartGroupsConfig } from './smartGroups'
 import type { EmailMessageDetail } from './mailTypes'
 
 const groupKey = (accountId: string, groupId: string): string => `${accountId}\u0000${groupId}`
@@ -37,56 +38,50 @@ export const EmailFilterControls: React.FC<{ settings?: boolean }> = ({ settings
 }
 
 const GroupPickerPopover: React.FC<{
+  id: string
   groups: SmartGroup[]
+  labels: SmartGroup[]
   initialIds: string[]
+  initialLabelIds: string[]
   onSave(next: string[]): void
+  onSaveLabels(next: string[]): void
   close(): void
-}> = ({ groups, initialIds, onSave, close }) => {
+}> = ({ id, groups, labels, initialIds, initialLabelIds, onSave, onSaveLabels, close }) => {
   const [selected, setSelected] = React.useState<string[]>(initialIds)
-  const flat = React.useMemo(() => flattenGroups(groups), [groups])
-  const atLimit = selected.length >= MAX_GROUPS_PER_MESSAGE
-  const toggle = (groupId: string) => {
-    const next = selected.includes(groupId)
-      ? selected.filter((id) => id !== groupId)
-      : selected.length < MAX_GROUPS_PER_MESSAGE
-        ? [...selected, groupId]
-        : selected
-    setSelected(next)
-    onSave(next)
-  }
+  const [selectedLabels, setSelectedLabels] = React.useState<string[]>(initialLabelIds)
+  const toggled = (current: string[], groupId: string, max: number) => current.includes(groupId) ? current.filter((item) => item !== groupId) : current.length < max ? [...current, groupId] : current
+  const toggle = (groupId: string) => { const next = toggled(selected, groupId, MAX_GROUPS_PER_MESSAGE); setSelected(next); onSave(next) }
+  const toggleLabel = (labelId: string) => { const next = toggled(selectedLabels, labelId, MAX_LABELS_PER_MESSAGE); setSelectedLabels(next); onSaveLabels(next) }
   return (
     <div className="email-group-picker-popover">
-      <div className="email-popover-label">{uiText('email.smartGroups.groups')}</div>
       <div className="email-group-picker-list">
-        {flat.map((entry) => {
-          const active = selected.includes(entry.group.id)
-          const disabled = !active && atLimit
-          return (
-            <button
-              key={entry.group.id}
-              type="button"
-              role="menuitemcheckbox"
-              aria-checked={active}
-              disabled={disabled}
-              className={`email-account-option email-group-option${active ? ' selected' : ''}`}
-              style={{ paddingInlineStart: 8 + entry.depth * 16 }}
-              onClick={() => toggle(entry.group.id)}
-            >
-              <span className="email-account-check" aria-hidden="true">{active ? '✓' : ''}</span>
-              <EmailGroupIcon icon={groupDisplayIcon(entry.group)} color={groupDisplayColor(entry.group)} />
-              <span className="email-row-label">{entry.group.name || '…'}</span>
-            </button>
-          )
-        })}
+        {labels.length > 0 && <>
+          <div className="email-popover-label">{uiText('email.smartGroups.labels')}</div>
+          {labels.map((entry) => <div key={entry.id} className="email-label-set" role="group" aria-label={entry.name}>
+            <span className="email-label-set-name">{entry.children.length > 0 && (entry.name || '…')}</span>
+            <div className="email-label-set-chips">{(entry.children.length ? entry.children : [entry]).map((label) => <button key={label.id} type="button" role="menuitemcheckbox" aria-checked={selectedLabels.includes(label.id)} className="email-label-chip"
+              style={{ '--email-group-color': paletteCssValue(groupDisplayColor(label)) } as CSSProperties} title={label.decision || undefined} onClick={() => toggleLabel(label.id)}>
+              <EmailGroupIcon icon={groupDisplayIcon(label)} /><span>{label.name || '…'}</span>
+            </button>)}</div>
+          </div>)}
+        </>}
+        {groups.length > 0 && <>
+          <div className="email-popover-label">{uiText('email.smartGroups.groups')}</div>
+          <GroupTree id={`pick:${id}`} groups={groups} role="menuitemcheckbox" selected={selected} disabled={(groupId) => !selected.includes(groupId) && selected.length >= MAX_GROUPS_PER_MESSAGE} label={uiText('email.smartGroups.groups')} onPick={toggle} />
+        </>}
       </div>
       <div className="email-popover-separator" />
       <div className="email-group-picker-foot">
-        <span className="email-group-picker-hint">{uiText('email.smartGroups.maxGroupsHint', { count: MAX_GROUPS_PER_MESSAGE })}</span>
-        {selected.length > 0 && (
+        <span className="email-group-picker-hint">{groups.length > 0 && uiText('email.smartGroups.maxGroupsHint', { count: MAX_GROUPS_PER_MESSAGE })}</span>
+        {(selected.length > 0 || selectedLabels.length > 0) && (
           <button
             type="button"
             className="email-group-picker-clear"
-            onClick={() => { setSelected([]); onSave([]); close() }}
+            onClick={() => {
+              if (selected.length) { setSelected([]); onSave([]) }
+              if (selectedLabels.length) { setSelectedLabels([]); onSaveLabels([]) }
+              close()
+            }}
           >
             {uiText('email.smartGroups.clearGroups')}
           </button>
@@ -96,12 +91,16 @@ const GroupPickerPopover: React.FC<{
   )
 }
 
+// A rule for a whole domain is offered for company addresses only: at these providers it would catch everybody.
+const PERSONAL_DOMAINS = /^(?:(?:gmail|googlemail|outlook|hotmail|live|msn|icloud|yahoo|ymail|aol|proton|protonmail|gmx|zoho|fastmail|posteo)\.[a-z]{2,3}(?:\.[a-z]{2})?|(?:me|mac|mail|qq|163|126)\.com|web\.de|mail\.ru|pm\.me|(?:bluewin|hispeed|sunrise)\.ch)$/
+
 export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({ message }) => {
   const { store } = useEmail()
   const config = useSmartGroups()
   const addRef = React.useRef<HTMLButtonElement>(null)
   const [assignment, setAssignment] = React.useState<{
     categoryIds: string[]
+    labelIds: string[]
     manual: boolean
     confidence: number | null
     source: string | null
@@ -110,6 +109,7 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
     revision: number
   }>({
     categoryIds: normalizeCategoryIds(message.categoryIds, message.categoryId),
+    labelIds: normalizeLabelIds(message.labelIds),
     manual: false,
     confidence: null,
     source: null,
@@ -133,6 +133,7 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
         if (!active) return
         setAssignment({
           categoryIds: normalizeCategoryIds(row?.categoryIds, row?.categoryId),
+          labelIds: normalizeLabelIds(row?.labelIds),
           manual: row?.manual === true,
           confidence: typeof row?.confidence === 'number' ? row.confidence : null,
           source: typeof row?.source === 'string' ? row.source : null,
@@ -148,6 +149,9 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   }, [message.id])
   const run = (promise: Promise<void>) => { setError(''); void promise.catch((reason) => setError(String(reason))) }
   const groups = config.enabled ? config.accounts[message.accountId]?.groups ?? [] : []
+  const labels = config.enabled && config.labels ? config.accounts[message.accountId]?.labels ?? [] : []
+  const assignedLabels = assignableLabels(labels).filter((label) => assignment.labelIds.includes(label.id))
+  const assignedLabelIds = assignedLabels.map((label) => label.id)
   const assignedPaths = assignment.categoryIds
     .map((id) => ({ id, path: findGroupPath(groups, id) }))
     .filter((entry): entry is { id: string; path: SmartGroup[] } => Boolean(entry.path?.length))
@@ -169,61 +173,69 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   const SelectField = api.ui.settings.SelectField
 
   const openPicker = () => {
-    if (!addRef.current || !groups.length) return
+    if (!addRef.current || !groups.length && !labels.length) return
     void api.ui.openPopover(
       ({ close }) => (
         <GroupPickerPopover
-          groups={groups}
+          id={message.accountId}
+          groups={allowMulti ? groups : []}
+          labels={labels}
           initialIds={assignedIds}
+          initialLabelIds={assignedLabelIds}
           onSave={(next) => run(store.assignCategories(message.id, next))}
+          onSaveLabels={(next) => run(store.assignLabels(message.id, next))}
           close={close}
         />
       ),
       { anchor: addRef.current },
-      { ariaLabel: uiText('email.group') }
+      { width: labels.length ? 420 : 300, ariaLabel: uiText('email.group') }
     )
   }
+  const sender = senderAddress(message.from), domain = sender.slice(sender.lastIndexOf('@') + 1)
+  // Every chip opens the group's own actions: show its mail, or sort the sender's mail here from now on.
+  const openChipMenu = (event: React.MouseEvent<HTMLElement>, group: SmartGroup, label: string, isLabel: boolean, removeChip: () => void) => {
+    const anchor = event.currentTarget
+    const known = (kind: 'address' | 'domain', value: string) => group.rules.some((rule) => rule.kind === kind && rule.value === value)
+    const addRule = (kind: 'address' | 'domain', value: string) => run(store.smartGroups.update((draft) => {
+      const entry = draft.accounts[message.accountId]
+      if (!entry) return
+      const list = isLabel ? entry.labels ?? [] : entry.groups
+      const current = findGroupPath(list, group.id)?.at(-1)
+      if (!current || current.rules.length >= SMART_GROUP_LIMITS.rules) return
+      const next = updateGroup(list, group.id, { rules: [...current.rules, { kind, value }] })
+      if (isLabel) entry.labels = next
+      else entry.groups = next
+    }))
+    void api.ui.openMenu([
+      { id: 'show', label: uiText('email.smartGroups.showGroup', { name: label }) },
+      ...(sender && !known('address', sender) ? [{ id: 'address', label: uiText('email.smartGroups.alwaysFrom', { sender }) }] : []),
+      ...(domain && !PERSONAL_DOMAINS.test(domain) && !known('domain', domain) ? [{ id: 'domain', label: uiText('email.smartGroups.alwaysFrom', { sender: `@${domain}` }) }] : []),
+      { type: 'separator' as const },
+      { id: 'remove', label: uiText('email.smartGroups.remove') }
+    ], { anchor }).then((choice) => {
+      if (choice === 'show') { if (isLabel) store.setFilters({ ...store.getSnapshot().filters, labelIds: [group.id] }); else void store.selectGroup(message.accountId, group.id) }
+      else if (choice === 'address') addRule('address', sender)
+      else if (choice === 'domain') addRule('domain', domain)
+      else if (choice === 'remove') removeChip()
+    })
+  }
+  const chip = (group: SmartGroup, label: string, isLabel: boolean, title: string, removeChip: () => void, extra?: React.ReactNode) => (
+    <span key={group.id} className={`email-org-chip${isLabel ? ' label' : ''}`} style={{ '--email-tag-color': paletteCssValue(groupDisplayColor(group)) } as CSSProperties} title={title}>
+      <button type="button" className="email-org-chip-main" aria-haspopup="menu" aria-label={uiText('email.smartGroups.tagMenu', { name: label })} onClick={(event) => openChipMenu(event, group, label, isLabel, removeChip)}>
+        <EmailGroupIcon icon={groupDisplayIcon(group)} className="email-org-icon" />
+        <span className="email-org-chip-label">{label}</span>
+        {extra}
+      </button>
+      <button type="button" className="email-org-chip-remove" aria-label={uiText('email.smartGroups.removeFromGroup', { name: label })} onClick={removeChip}><X /></button>
+    </span>
+  )
 
   return <div className="email-message-organization">
-    {groups.length > 0 && allowMulti && (
-      <>
-        {assignedPaths.map(({ id, path }, index) => {
-          const item = path[path.length - 1]
-          const label = path.map((group) => group.name || '…').join(' / ')
-          const color = groupDisplayColor(item)
-          return (
-            <span
-              key={id}
-              className="email-org-chip"
-              style={{ '--email-tag-color': paletteCssValue(color) } as CSSProperties}
-              title={index === 0 && basis ? `${label} · ${basis}` : label}
-            >
-              <EmailGroupIcon icon={groupDisplayIcon(item)} className="email-org-icon" />
-              <span className="email-org-chip-label">{label}</span>
-              {index === 0 && basisShort && <span className="email-org-chip-basis" aria-label={basis}>{basisShort}</span>}
-              <button
-                type="button"
-                className="email-org-chip-remove"
-                aria-label={uiText('email.smartGroups.removeFromGroup', { name: label })}
-                onClick={() => run(store.assignCategories(message.id, assignedIds.filter((existing) => existing !== id)))}
-              >
-                <X />
-              </button>
-            </span>
-          )
-        })}
-        <button
-          ref={addRef}
-          type="button"
-          className="email-org-add"
-          aria-label={uiText('email.smartGroups.addGroupToMessage')}
-          onClick={openPicker}
-        >
-          <Plus />
-          <span>{uiText('email.smartGroups.addGroupToMessage')}</span>
-        </button>
-      </>
-    )}
+    {allowMulti && assignedPaths.map(({ id, path }, index) => {
+      const label = path.map((group) => group.name || '…').join(' / ')
+      return chip(path[path.length - 1], label, false, index === 0 && basis ? `${label} · ${basis}` : label, () => run(store.assignCategories(message.id, assignedIds.filter((existing) => existing !== id))),
+        index === 0 && basisShort ? <span className="email-org-chip-basis" aria-label={basis}>{basisShort}</span> : undefined)
+    })}
     {groups.length > 0 && !allowMulti && (
       <>
         {leaf && <EmailGroupIcon icon={groupDisplayIcon(leaf)} color={groupDisplayColor(leaf)} className="email-org-icon" />}
@@ -237,10 +249,14 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
         </div>
       </>
     )}
+    {assignedLabels.map((label) => chip(label, label.name || '…', true, label.name, () => run(store.assignLabels(message.id, assignedLabelIds.filter((existing) => existing !== label.id)))))}
+    {(labels.length > 0 || allowMulti && groups.length > 0) && <button ref={addRef} type="button" className="email-org-add" aria-label={uiText(!labels.length ? 'email.smartGroups.addGroupToMessage' : groups.length && allowMulti ? 'email.smartGroups.addGroupOrLabel' : 'email.smartGroups.addLabel')} onClick={openPicker}>
+      <Plus /><span>{uiText(!labels.length ? 'email.smartGroups.addGroupToMessage' : groups.length && allowMulti ? 'email.smartGroups.addGroupOrLabel' : 'email.smartGroups.addLabel')}</span>
+    </button>}
     {!allowMulti && basis && <span className="email-category-basis">{basis}</span>}
     {allowMulti && known && !basisShort && basis && <span className="email-category-basis">{basis}</span>}
     {hint && <span className="email-category-basis">{hint}</span>}
-    {groups.length > 0 && <button type="button" className="email-org-sort" aria-busy={sorting} disabled={sorting}
+    {(groups.length > 0 || labels.length > 0) && <button type="button" className="email-org-sort" aria-busy={sorting} disabled={sorting}
       title={uiText(assignment.manual ? 'email.resetAutomatic' : 'email.smartGroups.sortAgainHint')}
       onClick={sortAgain}><Reload /><span>{uiText(sorting ? 'email.smartGroups.sorting' : 'email.smartGroups.sortAgain')}</span></button>}
     {error && <span role="alert">{error}</span>}

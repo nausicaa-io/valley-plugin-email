@@ -161,6 +161,7 @@ export interface EmailMessageSummary extends Omit<CachedMessage, 'text' | 'html'
   id: string
   categoryId?: string
   categoryIds?: string[]
+  labelIds?: string[]
   isVip?: boolean
   isSpam?: boolean
   hasContact?: boolean
@@ -193,6 +194,10 @@ export interface EmailFilters {
   /** The opened group plus its subgroups; `categoryId` names the opened group for labels. */
   categoryIds?: string[]
   categoryAccountId?: string
+  /** The labels picked in the mailbox's label bar. */
+  labelIds?: string[]
+  /** The same labels as the query takes them: one list per label set. */
+  labels?: string[][]
 }
 
 export interface EmailMessageQuery {
