@@ -22,5 +22,5 @@ Compose opens as its own tab. Choose the sending account, add recipients, expand
 
 - **Search.** Subjects, senders and full message bodies appear in Valley's content search.
 - **Contacts.** Senders show with their names and photos.
-- **Smart groups.** Each account sorts new mail into its own groups and subgroups, by simple sender rules or by any classification provider you pick, and only when the provider is at least as sure as the group’s threshold. It is off until you turn it on and never moves messages.
+- **Smart groups.** Each account sorts new mail into its own groups and subgroups, by simple sender rules or by any classification provider you pick, and only when the provider is at least as sure as the group’s threshold; mail it is not sure about waits in Needs review. Labels say what a message needs: its priority, a reply, a payment, a deadline, how to read it. It is off until you turn it on and never moves messages.
 - **Workflow.** Send messages and replies as part of an automation.

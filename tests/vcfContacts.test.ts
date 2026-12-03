@@ -139,7 +139,7 @@ describe('VCF contact parsing and Jev AI enrichment', () => {
     expect(seen[0].provider).toBe('jev')
     const payload = JSON.parse(seen[0].input)
     expect(payload.senderContact).toEqual({ known: true, name: 'Birk Fernwood', groups: ['Family'] })
-    expect(payload.signals).toEqual({ automatedSender: false, hasUnsubscribe: false })
+    expect(payload.signals).toEqual({ automatedSender: false, sentByMachine: false, mailingList: false, hasUnsubscribe: false })
 
     // Regrouping re-queues completed messages for the current revision and preserves manual assignments.
     const queued = await queue.enqueueAccount('forest', 'reclassify')

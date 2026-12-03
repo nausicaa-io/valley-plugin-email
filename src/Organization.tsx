@@ -41,16 +41,18 @@ const GroupPickerPopover: React.FC<{
   id: string
   groups: SmartGroup[]
   labels: SmartGroup[]
+  /** How many groups a message may have; with one, picking another replaces it. */
+  maxGroups: number
   initialIds: string[]
   initialLabelIds: string[]
   onSave(next: string[]): void
   onSaveLabels(next: string[]): void
   close(): void
-}> = ({ id, groups, labels, initialIds, initialLabelIds, onSave, onSaveLabels, close }) => {
+}> = ({ id, groups, labels, maxGroups, initialIds, initialLabelIds, onSave, onSaveLabels, close }) => {
   const [selected, setSelected] = React.useState<string[]>(initialIds)
   const [selectedLabels, setSelectedLabels] = React.useState<string[]>(initialLabelIds)
   const toggled = (current: string[], groupId: string, max: number) => current.includes(groupId) ? current.filter((item) => item !== groupId) : current.length < max ? [...current, groupId] : current
-  const toggle = (groupId: string) => { const next = toggled(selected, groupId, MAX_GROUPS_PER_MESSAGE); setSelected(next); onSave(next) }
+  const toggle = (groupId: string) => { const next = maxGroups === 1 ? selected.includes(groupId) ? [] : [groupId] : toggled(selected, groupId, maxGroups); setSelected(next); onSave(next) }
   const toggleLabel = (labelId: string) => { const next = toggled(selectedLabels, labelId, MAX_LABELS_PER_MESSAGE); setSelectedLabels(next); onSaveLabels(next) }
   return (
     <div className="email-group-picker-popover">
@@ -67,12 +69,12 @@ const GroupPickerPopover: React.FC<{
         </>}
         {groups.length > 0 && <>
           <div className="email-popover-label">{uiText('email.smartGroups.groups')}</div>
-          <GroupTree id={`pick:${id}`} groups={groups} role="menuitemcheckbox" selected={selected} disabled={(groupId) => !selected.includes(groupId) && selected.length >= MAX_GROUPS_PER_MESSAGE} label={uiText('email.smartGroups.groups')} onPick={toggle} />
+          <GroupTree id={`pick:${id}`} groups={groups} role="menuitemcheckbox" selected={selected} disabled={(groupId) => !selected.includes(groupId) && maxGroups > 1 && selected.length >= maxGroups} label={uiText('email.smartGroups.groups')} onPick={toggle} />
         </>}
       </div>
       <div className="email-popover-separator" />
       <div className="email-group-picker-foot">
-        <span className="email-group-picker-hint">{groups.length > 0 && uiText('email.smartGroups.maxGroupsHint', { count: MAX_GROUPS_PER_MESSAGE })}</span>
+        <span className="email-group-picker-hint">{groups.length > 0 && maxGroups > 1 && uiText('email.smartGroups.maxGroupsHint', { count: maxGroups })}</span>
         {(selected.length > 0 || selectedLabels.length > 0) && (
           <button
             type="button"
@@ -159,7 +161,6 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   const primary = assignedPaths[0]
   const leaf = primary?.path[primary.path.length - 1]
   const known = assignedPaths.length > 0
-  const allowMulti = config.multiGroup !== false
   // How the decision was made sits inside the first tag: the classifier's certainty as a percentage, otherwise its origin.
   const percent = assignment.confidence !== null ? Math.round(assignment.confidence * 100) : null
   const basis = !known ? '' : assignment.manual ? uiText('email.smartGroups.byYou') : assignment.source === 'rule' ? uiText('email.smartGroups.byAlways')
@@ -168,9 +169,8 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   const sorting = sortingFrom !== null
   const sortAgain = () => { setSortingFrom(assignment.revision); setError(''); void store.resetCategory(message.id).catch((reason) => { setSortingFrom(null); setError(String(reason)) }) }
   // An ungrouped automatic result names its most likely group below the threshold, so the threshold can be tuned.
-  const closest = known || assignment.manual || !assignment.bestCategoryId || assignment.bestConfidence === null ? undefined : findGroupPath(groups, assignment.bestCategoryId)
+  const closest = known && !leaf?.fallback || assignment.manual || !assignment.bestCategoryId || assignment.bestConfidence === null ? undefined : findGroupPath(groups, assignment.bestCategoryId)
   const hint = closest ? uiText('email.smartGroups.closest', { name: closest.map((group) => group.name).join(' / '), percent: Math.round(assignment.bestConfidence! * 100) }) : ''
-  const SelectField = api.ui.settings.SelectField
 
   const openPicker = () => {
     if (!addRef.current || !groups.length && !labels.length) return
@@ -178,8 +178,9 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
       ({ close }) => (
         <GroupPickerPopover
           id={message.accountId}
-          groups={allowMulti ? groups : []}
+          groups={groups}
           labels={labels}
+          maxGroups={config.multiGroup ? MAX_GROUPS_PER_MESSAGE : 1}
           initialIds={assignedIds}
           initialLabelIds={assignedLabelIds}
           onSave={(next) => run(store.assignCategories(message.id, next))}
@@ -231,30 +232,16 @@ export const MessageOrganization: React.FC<{ message: EmailMessageDetail }> = ({
   )
 
   return <div className="email-message-organization">
-    {allowMulti && assignedPaths.map(({ id, path }, index) => {
+    {assignedPaths.map(({ id, path }, index) => {
       const label = path.map((group) => group.name || '…').join(' / ')
       return chip(path[path.length - 1], label, false, index === 0 && basis ? `${label} · ${basis}` : label, () => run(store.assignCategories(message.id, assignedIds.filter((existing) => existing !== id))),
         index === 0 && basisShort ? <span className="email-org-chip-basis" aria-label={basis}>{basisShort}</span> : undefined)
     })}
-    {groups.length > 0 && !allowMulti && (
-      <>
-        {leaf && <EmailGroupIcon icon={groupDisplayIcon(leaf)} color={groupDisplayColor(leaf)} className="email-org-icon" />}
-        <div className="email-category-picker">
-          <SelectField
-            ariaLabel={uiText('email.group')}
-            value={primary?.id ?? ''}
-            onChange={(value) => run(store.assignCategory(message.id, value || null))}
-            options={[{ value: '', label: uiText('email.uncategorized') }, ...flattenGroups(groups).map((entry) => ({ value: entry.group.id, label: entry.path.join(' / '), color: groupDisplayColor(entry.group) }))]}
-          />
-        </div>
-      </>
-    )}
     {assignedLabels.map((label) => chip(label, label.name || '…', true, label.name, () => run(store.assignLabels(message.id, assignedLabelIds.filter((existing) => existing !== label.id)))))}
-    {(labels.length > 0 || allowMulti && groups.length > 0) && <button ref={addRef} type="button" className="email-org-add" aria-label={uiText(!labels.length ? 'email.smartGroups.addGroupToMessage' : groups.length && allowMulti ? 'email.smartGroups.addGroupOrLabel' : 'email.smartGroups.addLabel')} onClick={openPicker}>
-      <Plus /><span>{uiText(!labels.length ? 'email.smartGroups.addGroupToMessage' : groups.length && allowMulti ? 'email.smartGroups.addGroupOrLabel' : 'email.smartGroups.addLabel')}</span>
+    {(labels.length > 0 || groups.length > 0) && <button ref={addRef} type="button" className="email-org-add" aria-label={uiText(!labels.length ? 'email.smartGroups.addGroupToMessage' : groups.length ? 'email.smartGroups.addGroupOrLabel' : 'email.smartGroups.addLabel')} onClick={openPicker}>
+      <Plus /><span>{uiText(!labels.length ? 'email.smartGroups.addGroupToMessage' : groups.length ? 'email.smartGroups.addGroupOrLabel' : 'email.smartGroups.addLabel')}</span>
     </button>}
-    {!allowMulti && basis && <span className="email-category-basis">{basis}</span>}
-    {allowMulti && known && !basisShort && basis && <span className="email-category-basis">{basis}</span>}
+    {known && !basisShort && basis && <span className="email-category-basis">{basis}</span>}
     {hint && <span className="email-category-basis">{hint}</span>}
     {(groups.length > 0 || labels.length > 0) && <button type="button" className="email-org-sort" aria-busy={sorting} disabled={sorting}
       title={uiText(assignment.manual ? 'email.resetAutomatic' : 'email.smartGroups.sortAgainHint')}

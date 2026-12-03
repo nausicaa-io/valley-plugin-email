@@ -6,7 +6,7 @@ import { uiText } from './localization'
 import { EMAIL_ICON_FOLDER, useEmailIcons } from './emailIcons'
 import { ClassificationStatus } from './Organization'
 import { GroupEditor, type Edit } from './GroupEditor'
-import { groupPresets, starterLabels } from './groupCatalog'
+import { groupPresets, starterLabels, usesOlderSet } from './groupCatalog'
 import { chipRule, countGroupedMessages, countLabelledMessages, ruleChip, type SmartGroupsConfig } from './smartGroups'
 
 const DailyLimit: React.FC<{ value: number; save(value: number): void }> = ({ value, save }) => {
@@ -171,6 +171,8 @@ export const SmartGroupsSettings: React.FC = () => {
   const resolveContactChip = React.useCallback(async (value: string): Promise<string> => {
     const trimmed = value.trim()
     if (chipRule(trimmed) || trimmed.length < 2) return trimmed
+    const contactGroup = store.vcfContacts.getSnapshot().contacts.flatMap((contact) => contact.groups).find((name) => name.trim().toLowerCase() === trimmed.toLowerCase())
+    if (contactGroup) return ruleChip({ kind: 'contactGroup', value: contactGroup.trim() })
     const vcfMatches = store.vcfContacts.search(trimmed, 2)
     if (vcfMatches.length === 1) return ruleChip({ kind: 'contact', contactId: vcfMatches[0].id, label: vcfMatches[0].displayName })
     const provider = api.interop.services.providers(CONTACTS_DIRECTORY_V1)[0]
@@ -191,9 +193,25 @@ export const SmartGroupsSettings: React.FC = () => {
     update(draft => { draft.provider = { provider: connection.provider, connectionId: connection.id, model } })
   }
 
+  const entry = account ? config.accounts[account.id] : undefined
+  const older = entry ? usesOlderSet(entry) : false
+  const [upgrading, setUpgrading] = React.useState(false)
+  const [upgraded, setUpgraded] = React.useState('')
+  const upgrade = async (): Promise<void> => {
+    if (!account) return
+    const choice = await api.ui.confirm({ title: uiText('email.smartGroups.upgradeTitle', { account: account.address }), message: uiText('email.smartGroups.upgradeMessage'), actions: [
+      { label: uiText('auto.77dfd2135f4d'), value: 'cancel', variant: 'ghost' },
+      { label: uiText('email.smartGroups.upgradeAction'), value: 'switch', variant: 'primary' }
+    ] })
+    if (choice !== 'switch') return
+    setError(''); setUpgraded(''); setUpgrading(true)
+    try { await store.applyReadyMadeGroups(account.id); setUpgraded(account.id) }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)) }
+    finally { setUpgrading(false) }
+  }
   const presets = groupPresets(uiText), labelPresets = starterLabels(uiText)
   const aiName = (ref: AiModelRef | undefined) => ref ? connections.find(item => item.id === ref.connectionId)?.providerName ?? ref.provider : uiText('email.chooseClassifier')
-  const { Section, Row, Toggle, SelectField } = api.ui.settings
+  const { Section, Row, Toggle, SelectField, Button } = api.ui.settings
   const ready = Boolean(account && (groups.length > 0 || config.labels && labels.length > 0))
   const anyReady = snap.accounts.some((item) => (config.accounts[item.id]?.groups.length ?? 0) > 0 || config.labels && (config.accounts[item.id]?.labels?.length ?? 0) > 0)
 
@@ -223,7 +241,7 @@ export const SmartGroupsSettings: React.FC = () => {
             <Row title={uiText('email.smartGroups.multiGroup')} description={uiText('email.smartGroups.multiGroupDesc')}>
               <Toggle
                 label={uiText('email.smartGroups.multiGroup')}
-                checked={config.multiGroup !== false}
+                checked={config.multiGroup}
                 onChange={(multiGroup) => update((draft) => { draft.multiGroup = multiGroup })}
               />
             </Row>
@@ -254,6 +272,10 @@ export const SmartGroupsSettings: React.FC = () => {
               }))}
             />
           </Row>}
+          {older && <Row title={uiText('email.smartGroups.upgrade')} description={uiText('email.smartGroups.upgradeDesc')}>
+            <Button size="small" variant="primary" disabled={upgrading} onClick={() => { void upgrade() }}>{uiText('email.smartGroups.upgradeAction')}</Button>
+          </Row>}
+          {upgraded === account.id && <p className="email-settings-hint" role="status">{uiText('email.smartGroups.upgradeDone')}</p>}
           <p className="email-settings-hint">{uiText('email.smartGroups.groupsHint')}</p>
           <GroupEditor key={`groups:${account.id}`} kind="groups" groups={groups} counts={groupCounts} presets={presets} treeLabel={uiText('email.smartGroups.groupsFor', { account: account.address })} edit={edit} resolveContactChip={resolveContactChip} />
           <p className="email-settings-hint email-icon-folder-note">{uiText('email.smartGroups.iconFolderHint', { path: EMAIL_ICON_FOLDER })}</p>
@@ -267,7 +289,7 @@ export const SmartGroupsSettings: React.FC = () => {
           </Row>
           {config.labels && <>
             <p className="email-settings-hint">{uiText('email.smartGroups.labelsHint')}</p>
-            <GroupEditor key={`labels:${account.id}`} kind="labels" groups={labels} counts={labelCounts} presets={labelPresets} treeLabel={uiText('email.smartGroups.labelsFor', { account: account.address })} edit={editLabels} resolveContactChip={resolveContactChip} />
+            <GroupEditor key={`labels:${account.id}`} kind="labels" groups={labels} counts={labelCounts} presets={labelPresets} mailGroups={groups} treeLabel={uiText('email.smartGroups.labelsFor', { account: account.address })} edit={editLabels} resolveContactChip={resolveContactChip} />
           </>}
         </Section>
       )}

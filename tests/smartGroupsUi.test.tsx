@@ -52,18 +52,22 @@ describe('Smart groups settings', () => {
     await waitFor(async () => expect(Object.keys((await file(mock)).accounts)).toEqual(['forest', 'wetland']))
     const starters = (await file(mock)).accounts.forest.groups
     expect(starters.map((group: { name: string; icon?: string; color?: string; children: { name: string }[] }) => [group.name, group.icon, group.color, group.children.map(child => child.name)])).toEqual([
-      ['Personal', 'user', 'palette:blue', ['Family', 'Friends', 'Invitations & Events']],
-      ['Work', 'briefcase', 'palette:indigo', ['Meetings', 'Projects', 'Jobs & Applications']],
-      ['Receipts & Bills', 'receipt', 'palette:green', ['Purchase receipts', 'Bills', 'Subscriptions', 'Refunds', 'Donations']],
-      ['Orders & Deliveries', 'package', 'palette:amber', ['Order confirmations', 'Deliveries', 'Ready for pickup', 'Returns & Claims']],
-      ['Money & Bank', 'landmark', 'palette:forest', ['Bank & Cards', 'Investments', 'Taxes', 'Insurance']],
+      ['Security & Account', 'shield', 'palette:red', ['Verification codes (2FA)', 'Sign-in & security alerts', 'Account & password changes']],
+      ['Personal', 'user', 'palette:blue', ['Family', 'Friends', 'Invitations & Events', 'Photos & memories']],
+      ['Work', 'briefcase', 'palette:indigo', ['Projects & clients', 'Meetings', 'Jobs & Applications']],
+      ['School & Study', 'graduation-cap', 'palette:violet', ['Courses & Assignments', 'Exams & Grades']],
+      ['Finance', 'landmark', 'palette:forest', ['Bank & Cards', 'Bills, invoices & receipts', 'Subscriptions', 'Investments', 'Taxes', 'Insurance', 'Donations']],
+      ['Shopping & Orders', 'package', 'palette:amber', ['Order confirmations', 'Shipping & deliveries', 'Ready for pickup', 'Returns, refunds & claims']],
       ['Travel', 'plane', 'palette:cyan', ['Flights', 'Trains & Transit', 'Hotels & Stays', 'Cars & Rides']],
-      ['Food & Recipes', 'utensils', 'palette:coral', ['Recipes', 'Restaurants', 'Food delivery & Groceries']],
-      ['Health', 'activity', 'palette:rose', ['Appointments', 'Results & Prescriptions', 'Fitness & Sport']],
-      ['Social networks', 'message-square', 'palette:sky', ['Messages & Mentions', 'Activity & Suggestions', 'Communities & Forums']],
-      ['Apps & Services', 'bell', 'palette:muted-blue', ['Updates & Terms', 'Developer', 'Support']],
-      ['Ads & Promotions', 'megaphone', 'palette:orange', ['Promotions & Marketing', 'Deals & Offers', 'Newsletters', 'Surveys & Reviews']],
-      ['Security & Alerts', 'shield', 'palette:red', ['Sign-in codes', 'Sign-in alerts', 'Account changes']]
+      ['Home', 'home', 'palette:sand', ['Rent & housing', 'Utilities & Internet', 'Repairs & Services']],
+      ['Health', 'activity', 'palette:rose', ['Medical appointments', 'Results & Prescriptions', 'Fitness & Sport']],
+      ['Food & Dining', 'utensils', 'palette:coral', ['Food delivery & Groceries', 'Restaurants', 'Recipes']],
+      ['Official & Legal', 'scale', 'palette:slate', ['Government', 'Contracts & Legal']],
+      ['Entertainment', 'film', 'palette:magenta', ['Event tickets', 'Streaming & Media', 'Games']],
+      ['Apps & Tech', 'bell', 'palette:muted-blue', ['Developer & DevOps', 'Customer support', 'Shared files & docs', 'Updates & Terms']],
+      ['Social & Communities', 'message-square', 'palette:sky', ['Messages & Mentions', 'Activity & notifications', 'Communities & Forums']],
+      ['Marketing & Newsletters', 'megaphone', 'palette:orange', ['Promotions & deals', 'Newsletters & digests', 'Surveys & Reviews']],
+      ['Needs review', 'eye', 'palette:gray', []]
     ])
 
     const ai = await screen.findByRole('combobox', { name: 'AI' })
@@ -78,14 +82,14 @@ describe('Smart groups settings', () => {
 
     expect(screen.getByRole('combobox', { name: 'Account' })).toHaveValue('forest')
     // A long tree starts with its groups only, each naming its subgroups, and every row is closed.
-    expect(screen.queryByRole('button', { name: 'Edit Deliveries' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Edit Orders & Deliveries' })).toHaveTextContent('Order confirmations, Deliveries, Ready for pickup, Returns & Claims')
+    expect(screen.queryByRole('button', { name: 'Edit Shipping & deliveries' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Edit Shopping & Orders' })).toHaveTextContent('Order confirmations, Shipping & deliveries, Ready for pickup, Returns, refunds & claims')
     fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
-    expect(screen.getByRole('button', { name: 'Edit Deliveries' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edit Shipping & deliveries' })).toBeInTheDocument()
     expect(screen.queryByRole('slider', { name: /How sure/ })).toBeNull()
     expect(screen.queryByRole('textbox', { name: /Always put mail from/ })).toBeNull()
     const groupsOf = async () => (await file(mock)).accounts.forest.groups as SmartGroup[]
-    const travel = async () => (await groupsOf())[5]
+    const travel = async () => (await groupsOf())[6]
 
     // Edit Travel: its name, sorting sentence, certainty and sender rule.
     fireEvent.click(screen.getByRole('button', { name: 'Edit Travel' }))
@@ -113,78 +117,112 @@ describe('Smart groups settings', () => {
     const childName = screen.getByRole('textbox', { name: 'Group name' })
     fireEvent.change(childName, { target: { value: 'Rail passes' } }); fireEvent.keyDown(childName, { key: 'Enter' })
     await waitFor(async () => expect((await travel()).children.at(-1)).toMatchObject({ name: 'Rail passes', threshold: 60 }))
-    fireEvent.change(await screen.findByRole('combobox', { name: 'Group that contains Rail passes' }), { target: { value: 'receipts' } })
-    await waitFor(async () => expect((await groupsOf())[2].children.at(-1)?.name).toBe('Rail passes'))
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Group that contains Rail passes' }), { target: { value: 'finance' } })
+    await waitFor(async () => expect((await groupsOf())[4].children.at(-1)?.name).toBe('Rail passes'))
     expect((await travel()).children.map(child => child.name)).not.toContain('Rail passes')
 
     // Subgroups fold away; a search finds them again.
-    fireEvent.click(screen.getByRole('button', { name: 'Hide subgroups of Receipts & Bills' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Hide subgroups of Finance' }))
     expect(screen.queryByRole('button', { name: 'Edit Rail passes' })).toBeNull()
     fireEvent.change(screen.getByRole('textbox', { name: 'Search groups' }), { target: { value: 'rail pass' } })
     expect(screen.getByRole('button', { name: 'Edit Rail passes' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Edit Health' })).toBeNull()
     fireEvent.change(screen.getByRole('textbox', { name: 'Search groups' }), { target: { value: '' } })
 
-    // The row menu removes Security & Alerts, but only after a confirmation that says what happens to its mail.
+    // The row menu removes Security & Account, but only after a confirmation that says what happens to its mail.
     const confirm = vi.mocked(mock.api.ui.confirm)
-    fireEvent.contextMenu(screen.getByRole('button', { name: 'Edit Security & Alerts' }))
-    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Remove Security & Alerts?', message: expect.stringContaining('3 subgroups') })))
-    expect((await groupsOf()).some(group => group.name === 'Security & Alerts')).toBe(true)
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Edit Security & Account' }))
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Remove Security & Account?', message: expect.stringContaining('3 subgroups') })))
+    expect((await groupsOf()).some(group => group.name === 'Security & Account')).toBe(true)
     confirm.mockResolvedValueOnce('remove')
-    fireEvent.click(screen.getByRole('button', { name: 'More for Security & Alerts' }))
-    await waitFor(async () => expect((await groupsOf()).some(group => group.name === 'Security & Alerts')).toBe(false))
+    fireEvent.click(screen.getByRole('button', { name: 'More for Security & Account' }))
+    await waitFor(async () => expect((await groupsOf()).some(group => group.name === 'Security & Account')).toBe(false))
 
     // Ready-made groups: a single subgroup brings its group along, the rest can follow.
     fireEvent.click(screen.getByRole('button', { name: 'Ready-made' }))
     const gallery = screen.getByRole('group', { name: 'Ready-made groups' })
-    fireEvent.click(within(gallery).getByRole('button', { name: 'Add Sign-in codes' }))
+    fireEvent.click(within(gallery).getByRole('button', { name: 'Add Verification codes (2FA)' }))
     await waitFor(async () => expect((await groupsOf()).at(-1)).toMatchObject({ id: 'security', children: [{ id: 'security-codes' }] }))
-    fireEvent.click(within(gallery).getByRole('button', { name: 'Security & Alerts: Add 2 missing' }))
+    fireEvent.click(within(gallery).getByRole('button', { name: 'Security & Account: Add 2 missing' }))
     await waitFor(async () => expect((await groupsOf()).at(-1)!.children.map(child => child.id)).toEqual(['security-codes', 'security-logins', 'security-account']))
     fireEvent.click(within(gallery).getByRole('button', { name: 'Add all missing' }))
-    await waitFor(async () => expect((await groupsOf()).map(group => group.id)).toEqual(expect.arrayContaining(['school', 'home', 'official', 'entertainment', 'files'])))
-    expect(new Set((await groupsOf()).map(group => group.id)).size).toBe(17)
+    await waitFor(async () => expect((await groupsOf()).map(group => group.id)).toEqual(expect.arrayContaining(['school', 'home', 'official', 'entertainment', 'review'])))
+    expect(new Set((await groupsOf()).map(group => group.id)).size).toBe(16)
 
     // Labels are a second, separate kind with their own switch and ready-made sets.
     expect((await file(mock)).accounts.forest.labels).toBeUndefined()
     fireEvent.click(screen.getByRole('switch', { name: 'Label new mail' }))
     await waitFor(async () => expect((await file(mock)).accounts.forest.labels.map((set: SmartGroup) => [set.name, set.children.map(label => label.name)])).toEqual([
-      ['Reply', ['Needs reply', 'Follow-up', 'Waiting for them']],
-      ['Priority', ['Urgent', 'Important', 'Low priority']],
-      ['To do', ['To pay', 'To confirm or sign', 'To schedule', 'To send', 'To review']],
-      ['Date', ['Deadline', 'Appointment', 'Expires soon']],
-      ['Reading', ['For information', 'Read later', 'Automatic']]
+      ['Priority', ['Urgent', 'Important', 'Normal', 'Low']],
+      ['Response', ['Needs reply', 'Waiting on them']],
+      ['Action', ['To pay', 'To sign or confirm', 'To schedule', 'To review']],
+      ['Timing', ['Deadline', 'Scheduled event', 'Expires soon']],
+      ['Handling', ['Read carefully', 'Read later', 'Reference', 'Ephemeral']]
     ]))
     const labels = await screen.findByRole('list', { name: 'Labels for forest@example.test' })
     fireEvent.click(within(labels).getByRole('button', { name: 'Edit Needs reply' }))
     const clears = within(labels).getByRole('switch', { name: 'Remove when I reply' })
     expect(clears).toBeChecked()
     fireEvent.click(clears)
-    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[0].children[0].clearOnReply).toBeUndefined())
-    // Low priority filters, but stays out of the rows until it is switched on.
-    fireEvent.click(within(labels).getByRole('button', { name: 'Edit Low priority' }))
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[1].children[0].clearOnReply).toBeUndefined())
+    // Needs reply never lands on automatic or marketing mail; the limits are editable by name.
+    const automatic = within(labels).getByRole('switch', { name: 'Not for automatic mail' })
+    expect(automatic).toBeChecked()
+    fireEvent.click(automatic)
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[1].children[0].skipAutomatic).toBeUndefined())
+    const never = within(labels).getByRole('textbox', { name: 'Groups that never get Needs reply' })
+    fireEvent.change(never, { target: { value: 'games' } }); fireEvent.keyDown(never, { key: 'Enter' })
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[1].children[0].skipGroups).toEqual(['ads', 'security-codes', 'entertainment-games']))
+    fireEvent.click(within(labels).getByRole('button', { name: 'Edit Action' }))
+    fireEvent.change(within(labels).getByRole('combobox', { name: 'Labels per message in Action' }), { target: { value: 'one' } })
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[2].mode).toBeUndefined())
+    // Low filters, but stays out of the rows until it is switched on.
+    fireEvent.click(within(labels).getByRole('button', { name: 'Edit Low' }))
     const inList = within(labels).getByRole('switch', { name: 'Show in the mail list' })
     expect(inList).not.toBeChecked()
     fireEvent.click(inList)
-    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[1].children[2].hideInList).toBeUndefined())
-    expect((await groupsOf())).toHaveLength(17)
+    await waitFor(async () => expect((await file(mock)).accounts.forest.labels[0].children[3].hideInList).toBeUndefined())
+    expect((await groupsOf())).toHaveLength(16)
 
-    // Allow multiple groups toggle defaults on and persists changes.
+    // Allow multiple groups toggle defaults off and persists changes.
     const multiSwitch = screen.getByRole('switch', { name: 'Allow multiple groups' })
-    expect(multiSwitch).toBeChecked()
-    fireEvent.click(multiSwitch)
-    await waitFor(async () => expect((await file(mock)).multiGroup).toBe(false))
+    expect(multiSwitch).not.toBeChecked()
     fireEvent.click(multiSwitch)
     await waitFor(async () => expect((await file(mock)).multiGroup).toBe(true))
+    fireEvent.click(multiSwitch)
+    await waitFor(async () => expect((await file(mock)).multiGroup).toBe(false))
 
     // Plain-language copy check (no internal jargon in visible settings text).
     const words = document.body.textContent ?? ''
     expect(words).not.toMatch(/classif|provider|confidence|threshold|rule|taxonom/i)
 
-    // Switch account: wetland still has its own Security & Alerts group.
+    // Switch account: wetland still has its own Security & Account group.
     fireEvent.change(screen.getByRole('combobox', { name: 'Account' }), { target: { value: 'wetland' } })
-    expect(await screen.findByRole('button', { name: 'Edit Security & Alerts' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Edit Security & Account' })).toBeInTheDocument()
   }, 30_000)
+})
+
+describe('The new ready-made groups', () => {
+  it('replace an older set after a confirmation and keep the senders', async () => {
+    const mock = mailbox()
+    await mock.api.data.files.writeTextGuarded(SMART_GROUPS_FILE, JSON.stringify(seeded), null)
+    dispose = register(mock.api)
+    render(<Settings section="grouping" />)
+    const confirm = vi.mocked(mock.api.ui.confirm)
+    fireEvent.click(await screen.findByRole('button', { name: 'Switch' }))
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Switch forest@example.test to the new groups?' })))
+    expect((await file(mock)).accounts.forest.groups[0].id).toBe('receipts')
+    confirm.mockResolvedValueOnce('switch')
+    fireEvent.click(screen.getByRole('button', { name: 'Switch' }))
+    await waitFor(async () => expect((await file(mock)).accounts.forest.groups.map((group: SmartGroup) => group.id)).toContain('review'))
+    const next = await file(mock)
+    expect(next.multiGroup).toBe(false)
+    expect(next.accounts.wetland.groups).toEqual([])
+    expect(next.accounts.forest.groups[1].children[0]).toMatchObject({ id: 'personal-family', rules: [{ kind: 'contactGroup', value: 'Family' }, { kind: 'address', value: 'aunt@kin.example' }] })
+    expect(next.accounts.forest.groups[4].children.at(-1)).toMatchObject({ id: 'billing' })
+    await screen.findByText(/^Switched\. Regroup this account/)
+    expect(screen.queryByRole('button', { name: 'Switch' })).toBeNull()
+  })
 })
 
 describe('Smart groups in the mail view', () => {
@@ -319,7 +357,7 @@ describe('Smart groups in the mail view', () => {
       addresses: { from: [{ name: '', address: 'notes@power.example' }], to: [], cc: [], replyTo: [] } } as unknown as EmailMessageDetail
     render(<MessageOrganization message={message} />)
     expect(await screen.findByText('Closest: Receipts / Billing, 42% sure')).toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: 'Category' })).toHaveValue('')
+    expect(screen.getByRole('button', { name: 'Add group' })).toBeInTheDocument()
   })
 
   it('removes VIP filter from EmailFilterControls and keeps Contacts, Spam and Group', async () => {

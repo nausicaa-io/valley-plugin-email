@@ -8,7 +8,7 @@ import { openEntries, searchEntries } from './GroupTree'
 import { addPreset, existingPreset, presetMissing } from './groupCatalog'
 import {
   addGroup, canMoveInto, chipRule, DEFAULT_THRESHOLD, descendantIds, findGroupPath, flattenGroups, groupDisplayColor, groupDisplayIcon, moveGroup, moveGroupBeside,
-  moveGroupInto, newSmartGroup, nextSmartGroupColor, removeGroup, ruleChip, SMART_GROUP_LIMITS, updateGroup, type SmartGroup, type SmartGroupEntry
+  moveGroupInto, newSmartGroup, nextSmartGroupColor, removeGroup, ruleChip, SMART_GROUP_LIMITS, updateGroup, type LabelSetMode, type SmartGroup, type SmartGroupEntry
 } from './smartGroups'
 
 const OPEN_TREE = 24
@@ -76,6 +76,8 @@ interface EditorContext {
   labels: boolean
   maxDepth: number
   groups: SmartGroup[]
+  /** The account's groups while its labels are edited, for "Never in these groups". */
+  mailGroups: SmartGroup[]
   counts: Readonly<Record<string, number>>
   edit: Edit
   resolveContactChip(value: string): Promise<string>
@@ -89,6 +91,14 @@ const GroupDetails: React.FC<{ entry: SmartGroupEntry; context: EditorContext; f
   const { ColorField, ChipsField, SelectField, Toggle, Button } = api.ui.settings
   const name = group.name || uiText(labels ? 'email.smartGroups.newLabel' : 'email.smartGroups.unnamed')
   const labelSet = labels && group.children.length > 0
+  const setMode = labels && parentId ? findGroupPath(groups, parentId)?.at(-1)?.mode : undefined
+  const exactlyOne = setMode === 'always' || setMode === 'scale'
+  const groupNames = (id: string): string => findGroupPath(context.mailGroups, id)?.map((part) => part.name || '…').join(' / ') ?? ''
+  const groupIdFor = (value: string): string => {
+    const wanted = value.trim().toLowerCase()
+    const entries = flattenGroups(context.mailGroups)
+    return (entries.find((item) => item.group.id === value) ?? entries.find((item) => item.path.join(' / ').toLowerCase() === wanted) ?? entries.find((item) => item.group.name.trim().toLowerCase() === wanted))?.group.id ?? value
+  }
   const patch = (change: Partial<Omit<SmartGroup, 'id'>>): void => edit((current) => updateGroup(current, group.id, change))
   const parents = flattenGroups(groups).filter((candidate) => candidate.group.id !== group.id && (candidate.group.id === parentId || canMoveInto(groups, group.id, candidate.group.id, maxDepth)))
   return (
@@ -99,7 +109,10 @@ const GroupDetails: React.FC<{ entry: SmartGroupEntry; context: EditorContext; f
           autoFocus={focusName} maxLength={SMART_GROUP_LIMITS.name} onCommit={(value) => patch({ name: value })} className="email-group-name-input" />
         <span className="email-group-color-slot"><ColorField key={`color:${group.id}`} value={groupDisplayColor(group)} onChange={(color) => patch({ color })} ariaLabel={uiText('email.smartGroups.colorFor', { name })} /></span>
       </div>
-      {labelSet ? <p className="email-settings-hint">{uiText('email.smartGroups.labelSetHint')}</p> : <>
+      {labelSet ? <Field label={uiText('email.smartGroups.labelSetMode')}>
+        <SelectField key={`mode:${group.id}`} ariaLabel={uiText('email.smartGroups.labelSetModeFor', { name })} value={group.mode ?? 'one'} onChange={(value) => patch({ mode: value === 'one' ? undefined : value as LabelSetMode })}
+          options={(['one', 'many', 'always', 'scale'] as const).map((value) => ({ value, label: uiText(`email.smartGroups.labelSetMode.${value}`), description: uiText(`email.smartGroups.labelSetMode.${value}Desc`) }))} />
+      </Field> : group.fallback ? <p className="email-settings-hint">{uiText('email.smartGroups.fallbackHint')}</p> : <>
         <Field label={uiText('email.smartGroups.when')}>
           <CommitField key={`decision:${group.id}:${group.decision}`} rows={2} initial={group.decision} ariaLabel={uiText('email.smartGroups.whenFor', { name })} placeholder={uiText('email.smartGroups.whenPlaceholder')} maxLength={SMART_GROUP_LIMITS.decision} onCommit={(value) => patch({ decision: value })} />
         </Field>
@@ -107,12 +120,12 @@ const GroupDetails: React.FC<{ entry: SmartGroupEntry; context: EditorContext; f
           <ChipsField key={`rules:${group.id}`} style={{ width: '100%' }} ariaLabel={uiText('email.smartGroups.alwaysFor', { name })} placeholder={uiText('email.smartGroups.alwaysPlaceholder')} commitOn={['enter', 'comma', 'blur']}
             items={group.rules.map(ruleChip)} normalize={context.resolveContactChip}
             validate={(value) => chipRule(value) ? true : uiText('email.smartGroups.unknownSender', { value })}
-            renderChip={(item) => { const parsed = chipRule(item); return parsed?.kind === 'contact' ? parsed.label : item }}
+            renderChip={(item) => { const parsed = chipRule(item); return parsed?.kind === 'contact' ? parsed.label : parsed?.kind === 'contactGroup' ? uiText('email.smartGroups.contactGroup', { name: parsed.value }) : item }}
             onChange={(items) => patch({ rules: items.map(chipRule).filter((item): item is NonNullable<typeof item> => Boolean(item)).slice(0, SMART_GROUP_LIMITS.rules) })} />
         </Field>
       </>}
       <div className="email-group-field-row">
-        {!labelSet && <Field label={uiText('email.smartGroups.sureLabel')} hint={uiText('email.smartGroups.sureHint')} className="email-group-sure-field">
+        {!labelSet && !group.fallback && !exactlyOne && <Field label={uiText('email.smartGroups.sureLabel')} hint={uiText('email.smartGroups.sureHint')} className="email-group-sure-field">
           <Certainty key={`sure:${group.id}`} group={group} name={name} onCommit={(threshold) => patch({ threshold })} />
         </Field>}
         {(parents.length > 0 || parentId !== null) && <Field label={uiText('email.smartGroups.inside')} className="email-group-inside-field">
@@ -125,6 +138,13 @@ const GroupDetails: React.FC<{ entry: SmartGroupEntry; context: EditorContext; f
           <Toggle key={`reply:${group.id}`} label={uiText('email.smartGroups.clearOnReply')} checked={group.clearOnReply === true} onChange={(on) => patch({ clearOnReply: on ? true : undefined })} /></div>
         <div className="email-group-toggle"><span>{uiText('email.smartGroups.showInList')}</span>
           <Toggle key={`list:${group.id}`} label={uiText('email.smartGroups.showInList')} checked={!group.hideInList} onChange={(on) => patch({ hideInList: on ? undefined : true })} /></div>
+        <div className="email-group-toggle"><span>{uiText('email.smartGroups.skipAutomatic')}</span>
+          <Toggle key={`automatic:${group.id}`} label={uiText('email.smartGroups.skipAutomatic')} checked={group.skipAutomatic === true} onChange={(on) => patch({ skipAutomatic: on ? true : undefined })} /></div>
+        {context.mailGroups.length > 0 && <Field label={uiText('email.smartGroups.skipGroups')}>
+          <ChipsField key={`skip:${group.id}`} style={{ width: '100%' }} ariaLabel={uiText('email.smartGroups.skipGroupsFor', { name })} placeholder={uiText('email.smartGroups.skipGroupsPlaceholder')} commitOn={['enter', 'comma', 'blur']}
+            items={group.skipGroups ?? []} normalize={groupIdFor} validate={(value) => groupNames(groupIdFor(value)) ? true : uiText('email.smartGroups.unknownGroup', { value })}
+            renderChip={(item) => groupNames(groupIdFor(item)) || '…'} onChange={(items) => { const ids = [...new Set(items.map(groupIdFor).filter(groupNames))]; patch({ skipGroups: ids.length ? ids : undefined }) }} />
+        </Field>}
       </>}
       <div className="email-group-foot">
         <Button size="small" variant="ghost" onClick={() => context.remove(group)}>{uiText('email.smartGroups.remove')}</Button>
@@ -187,7 +207,8 @@ export const GroupEditor: React.FC<{
   treeLabel: string
   edit: Edit
   resolveContactChip(value: string): Promise<string>
-}> = ({ kind, groups, counts, presets, treeLabel, edit, resolveContactChip }) => {
+  mailGroups?: SmartGroup[]
+}> = ({ kind, groups, counts, presets, treeLabel, edit, resolveContactChip, mailGroups = [] }) => {
   const labels = kind === 'labels'
   const maxDepth = labels ? SMART_GROUP_LIMITS.labelDepth : SMART_GROUP_LIMITS.depth
   const [openId, setOpenId] = React.useState<string | null>(null)
@@ -233,7 +254,7 @@ export const GroupEditor: React.FC<{
     setOpenId((current) => current && descendantIds(group).includes(current) ? null : current)
     edit((current) => removeGroup(current, group.id))
   }
-  const context: EditorContext = { labels, maxDepth, groups, counts, edit, resolveContactChip, addChild: addTo, remove: (group) => { void remove(group) } }
+  const context: EditorContext = { labels, maxDepth, groups, mailGroups, counts, edit, resolveContactChip, addChild: addTo, remove: (group) => { void remove(group) } }
 
   const reorder = useReorderDrag<SmartGroupEntry>({
     items: entries,
@@ -319,7 +340,7 @@ export const GroupEditor: React.FC<{
             const name = displayName(group), count = counts[group.id] ?? 0
             const { className: handleClass = '', ...handle } = reorder.getHandleProps(entry)
             const drop = dropProps(entry)
-            const summary = parent && (labels || isClosed || !group.decision) ? group.children.map((child) => displayName(child)).join(', ') : sentence(group.decision)
+            const summary = group.fallback ? uiText('email.smartGroups.fallbackHint') : parent && (labels || isClosed || !group.decision) ? group.children.map((child) => displayName(child)).join(', ') : sentence(group.decision)
             const style = { '--email-depth': depth, '--email-group-color': paletteCssValue(groupDisplayColor(group)) } as CSSProperties
             return (
               <li key={group.id} className={`email-group-item${open ? ' open' : ''}`} data-depth={depth} data-parent={parentId ?? undefined} style={style}>

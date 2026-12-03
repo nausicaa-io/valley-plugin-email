@@ -7,7 +7,9 @@ import type { EmailFilters, EmailMailboxView } from './mailTypes'
 
 export { encodeCategoryKeys, MAX_GROUPS_PER_MESSAGE, MAX_LABELS_PER_MESSAGE, normalizeCategoryIds, normalizeLabelIds }
 
-export type SmartGroupRule = { kind: 'address'; value: string } | { kind: 'domain'; value: string } | { kind: 'contact'; contactId: string; label: string }
+export type SmartGroupRule = { kind: 'address'; value: string } | { kind: 'domain'; value: string } | { kind: 'contact'; contactId: string; label: string } | { kind: 'contactGroup'; value: string }
+export type LabelSetMode = 'many' | 'always' | 'scale'
+export interface SmartGroupMessage { sender: string; contactIds: ReadonlySet<string>; /** Lower-cased Contacts groups of the sender. */ contactGroups?: ReadonlySet<string>; /** Sent by a machine; labels marked `skipAutomatic` never apply. */ automatic?: boolean; /** The message's groups with their parents, for `skipGroups`. */ groupIds?: readonly string[] }
 export interface SmartGroup {
   id: string
   name: string
@@ -23,8 +25,18 @@ export interface SmartGroup {
   clearOnReply?: true
   /** Labels only: the label filters and shows in the reader, but stays out of the mail list's rows. */
   hideInList?: true
+  /** Groups of one branch are compared in one question, after a first question that picks the branch. */
+  branch?: string
+  /** Takes the mail no other group is sure about. It is never offered to the AI. */
+  fallback?: true
+  /** Label sets only: `many` gives every label that fits, `always` exactly one, `scale` exactly one on an ordered scale. Without it a message gets at most one. */
+  mode?: LabelSetMode
+  /** Labels only: never on mail sent by a machine. */
+  skipAutomatic?: true
+  /** Labels only: never on mail in these groups or their subgroups. */
+  skipGroups?: string[]
 }
-/** `groups` say what a message is about; `labels` say what it needs. A label with children is a set that gives a message at most one of them. */
+/** `groups` say what a message is about; `labels` say what it needs. A label with children is a set (see `mode`). */
 export interface SmartGroupsAccount { groups: SmartGroup[]; labels?: SmartGroup[] }
 export interface SmartGroupsConfig { version: 1; enabled: boolean; multiGroup: boolean; labels: boolean; provider: AiModelRef | null; dailyLimit: number; accounts: Record<string, SmartGroupsAccount> }
 export interface SmartGroupEntry { group: SmartGroup; depth: number; path: string[]; parentId: string | null }
@@ -44,7 +56,7 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 const normalizeIcon = (value: unknown): string | undefined => typeof value === 'string' && ICON_NAME.test(value.trim()) ? value.trim() : undefined
 const normalizeColor = (value: unknown): string | undefined => normalizePaletteValue(typeof value === 'string' ? value.trim() : undefined)
 
-export const emptySmartGroups = (): SmartGroupsConfig => ({ version: 1, enabled: false, multiGroup: true, labels: false, provider: null, dailyLimit: 100, accounts: {} })
+export const emptySmartGroups = (): SmartGroupsConfig => ({ version: 1, enabled: false, multiGroup: false, labels: false, provider: null, dailyLimit: 100, accounts: {} })
 export const dailyLimitValue = (value: unknown): number => Math.max(0, Math.min(10000, Math.floor(Number(value ?? 100) || 0)))
 export const newGroupId = (): string => `g-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
 
@@ -53,6 +65,10 @@ function normalizeRule(value: unknown): SmartGroupRule | null {
   if (raw.kind === 'contact') {
     const contactId = text(raw.contactId, 200)
     return contactId ? { kind: 'contact', contactId, label: text(raw.label, SMART_GROUP_LIMITS.name) || contactId } : null
+  }
+  if (raw.kind === 'contactGroup') {
+    const value = text(raw.value, SMART_GROUP_LIMITS.name)
+    return value ? { kind: 'contactGroup', value } : null
   }
   if (raw.kind !== 'address' && raw.kind !== 'domain') return null
   const entry = text(raw.value, SMART_GROUP_LIMITS.value).toLowerCase()
@@ -70,6 +86,8 @@ function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budge
     const threshold = Number(raw.threshold)
     const icon = normalizeIcon(raw.icon)
     const color = normalizeColor(raw.color)
+    const branch = text(raw.branch, SMART_GROUP_LIMITS.name)
+    const skipGroups = Array.isArray(raw.skipGroups) ? [...new Set(raw.skipGroups.map((entry) => text(entry, 200)).filter(Boolean))].slice(0, 50) : []
     groups.push({
       id,
       name: text(raw.name, SMART_GROUP_LIMITS.name),
@@ -80,7 +98,12 @@ function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budge
       ...(icon ? { icon } : {}),
       ...(color ? { color } : {}),
       ...(raw.clearOnReply === true ? { clearOnReply: true as const } : {}),
-      ...(raw.hideInList === true ? { hideInList: true as const } : {})
+      ...(raw.hideInList === true ? { hideInList: true as const } : {}),
+      ...(branch ? { branch } : {}),
+      ...(raw.fallback === true ? { fallback: true as const } : {}),
+      ...(raw.mode === 'many' || raw.mode === 'always' || raw.mode === 'scale' ? { mode: raw.mode } : {}),
+      ...(raw.skipAutomatic === true ? { skipAutomatic: true as const } : {}),
+      ...(skipGroups.length ? { skipGroups } : {})
     })
   }
   return groups
@@ -108,7 +131,7 @@ export function normalizeSmartGroups(value: unknown): SmartGroupsConfig {
 export function migrateLegacyGrouping(legacy: unknown, sharedGroups: { id: string; name: string }[], accountIds: string[]): SmartGroupsConfig {
   const raw = record(legacy), categories = Object.entries(record(raw.categories)).filter(([id, description]) => id !== NO_GROUP && typeof description === 'string')
   const groups = categories.map(([id, description]) => ({ id, name: sharedGroups.find(group => group.id === id)?.name ?? id, decision: String(description), threshold: DEFAULT_THRESHOLD, rules: [], children: [] }))
-  const config = normalizeSmartGroups({ enabled: raw.automatic === true, dailyLimit: raw.dailyLimit, provider: null })
+  const config = normalizeSmartGroups({ enabled: raw.automatic === true, multiGroup: false, dailyLimit: raw.dailyLimit, provider: null })
   if (groups.length) for (const id of accountIds) config.accounts[id] = normalizeAccount({ groups })
   return config
 }
@@ -264,19 +287,27 @@ export function senderAddress(from: string): string {
   return (match?.[1] ?? '').trim().toLowerCase()
 }
 
-export function ruleMatches(rule: SmartGroupRule, sender: string, contactIds: ReadonlySet<string>): boolean {
+const FAMILY_GROUPS = ['family', 'familie', 'famille', 'familia', '家人', '家庭']
+
+export function ruleMatches(rule: SmartGroupRule, message: SmartGroupMessage): boolean {
+  const { sender } = message
   if (!sender) return false
-  if (rule.kind === 'contact') return contactIds.has(rule.contactId)
+  if (rule.kind === 'contact') return message.contactIds.has(rule.contactId)
+  if (rule.kind === 'contactGroup') {
+    const name = rule.value.trim().toLowerCase()
+    return (FAMILY_GROUPS.includes(name) ? FAMILY_GROUPS : [name]).some((value) => message.contactGroups?.has(value))
+  }
   if (!rule.value) return false
   if (rule.kind === 'address') return sender === rule.value
   const domain = sender.slice(sender.lastIndexOf('@') + 1)
   return domain === rule.value || domain.endsWith(`.${rule.value}`)
 }
 
-export const usesContacts = (groups: SmartGroup[]): boolean => flattenGroups(groups).some(entry => entry.group.rules.some(rule => rule.kind === 'contact'))
+export const usesContacts = (groups: SmartGroup[]): boolean => flattenGroups(groups).some(entry => entry.group.rules.some(rule => rule.kind === 'contact' || rule.kind === 'contactGroup'))
 export const hasRules = (groups: SmartGroup[]): boolean => flattenGroups(groups).some(entry => entry.group.rules.some(rule => rule.kind === 'contact' || Boolean(rule.value)))
 
 function groupAiDescription(group: SmartGroup): string {
+  if (group.fallback) return ''
   const childNames = group.children.map((child) => child.name.trim()).filter(Boolean)
   const childDecisions = group.children.filter((child) => child.decision).map((child) => `${child.name}: ${child.decision}`)
   if (group.decision) {
@@ -290,31 +321,91 @@ function groupAiDescription(group: SmartGroup): string {
 }
 
 type GroupMatch = { group: SmartGroup; confidence: number; source: 'rule' | 'ai' }
+type Paused = Extract<SmartGroupOutcome, { status: 'paused' }>
+type Scored = { group: SmartGroup; probability: number }
 
-async function refineMatch(
-  initial: GroupMatch,
-  message: { sender: string; contactIds: ReadonlySet<string> },
-  classify?: SmartGroupClassifier
-): Promise<{ status: 'decided'; match: GroupMatch } | { status: 'paused'; reason: 'unavailable' | 'rate-limited'; retryAt: number }> {
+/** The group a sender rule puts the message in: a group of this level first, else the nearest one below it. */
+export function ruledGroup(level: SmartGroup[], message: SmartGroupMessage): SmartGroup | undefined {
+  const own = level.find((group) => group.rules.some((rule) => ruleMatches(rule, message)))
+  if (own) return own
+  for (const group of level) {
+    const inner = ruledGroup(group.children, message)
+    if (inner) return inner
+  }
+  return undefined
+}
+
+export const fallbackGroup = (groups: SmartGroup[]): SmartGroup | undefined => flattenGroups(groups).find((entry) => entry.group.fallback)?.group
+
+/** Above this many top-level groups a first question picks the branch, so no question weighs too many similar answers. */
+const ROUTE_ABOVE = 8
+const ROUTE_SURE = 0.65
+const ROUTE_SECOND = 0.2
+
+type Asked = { status: 'asked'; scored: Scored[]; none: number } | Paused
+interface Candidate { group: SmartGroup; description: string }
+
+async function ask(candidates: Candidate[], none: string, classify: SmartGroupClassifier): Promise<Asked> {
+  const result = await classify([...candidates.map(({ group, description }) => ({ id: group.id, description })), { id: NO_GROUP, description: none }])
+  if (result.status === 'paused') return result
+  return { status: 'asked', scored: candidates.map(({ group }) => ({ group, probability: Number(result.probabilities[group.id] ?? 0) })), none: Number(result.probabilities[NO_GROUP] ?? 0) }
+}
+
+/** Compares the top-level groups. Many groups are asked in two steps: first the branch, then the groups of the likeliest branch (of two while the first answer is unsure). */
+async function askTopLevel(groups: SmartGroup[], classify: SmartGroupClassifier): Promise<Asked | undefined> {
+  const none = 'None of these groups fits this message.'
+  const candidates = groups.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
+  if (!candidates.length) return undefined
+  const branches = new Map<string, Candidate[]>()
+  for (const candidate of candidates) {
+    const key = candidate.group.branch ? `branch:${candidate.group.branch}` : candidate.group.id
+    branches.set(key, [...branches.get(key) ?? [], candidate])
+  }
+  if (candidates.length <= ROUTE_ABOVE || branches.size < 2 || branches.size === candidates.length) return ask(candidates, none, classify)
+
+  const size = Math.floor(3800 / Math.max(...[...branches.values()].map((members) => members.length)))
+  const result = await classify([
+    ...[...branches].map(([id, members]) => ({ id, description: members.map(({ description }) => description.slice(0, size - 2)).join('; ') })),
+    { id: NO_GROUP, description: none }
+  ])
+  if (result.status === 'paused') return result
+  const ranked = [...branches].map(([id, members]) => ({ members, probability: Number(result.probabilities[id] ?? 0) })).sort((a, b) => b.probability - a.probability)
+  const none0 = Number(result.probabilities[NO_GROUP] ?? 0)
+  const [first, second] = ranked
+  if (!first.probability || none0 >= 0.5) return { status: 'asked', scored: [], none: none0 }
+  const explored = first.probability < ROUTE_SURE && second.probability >= ROUTE_SECOND ? [first, second] : [first]
+  const total = explored.reduce((sum, branch) => sum + branch.probability, 0)
+  const scored: Scored[] = []
+  let noneTotal = 0
+  for (const branch of explored) {
+    const weight = branch.probability / total
+    if (branch.members.length === 1) {
+      scored.push({ group: branch.members[0].group, probability: explored.length === 1 ? branch.probability : weight })
+      if (explored.length === 1) noneTotal = none0
+      continue
+    }
+    const inner = await ask(branch.members, none, classify)
+    if (inner.status === 'paused') return inner
+    scored.push(...inner.scored.map((entry) => ({ group: entry.group, probability: entry.probability * weight })))
+    noneTotal += inner.none * weight
+  }
+  return { status: 'asked', scored, none: noneTotal }
+}
+
+async function refineMatch(initial: GroupMatch, depth: number, message: SmartGroupMessage, classify?: SmartGroupClassifier): Promise<{ status: 'decided'; match: GroupMatch } | Paused> {
   let chosen = initial
   let level = initial.group.children
-  for (let depth = 1; level.length && depth < SMART_GROUP_LIMITS.depth; depth++) {
+  for (; level.length && depth < SMART_GROUP_LIMITS.depth; depth++) {
     let next: GroupMatch | undefined
-    const ruled = level.find((group) => group.rules.some((rule) => ruleMatches(rule, message.sender, message.contactIds)))
+    const ruled = ruledGroup(level, message)
     if (ruled) next = { group: ruled, confidence: 1, source: 'rule' }
     else if (classify) {
-      const eligible = level.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
-      if (eligible.length) {
-        const result = await classify([
-          ...eligible.map(({ group, description }) => ({ id: group.id, description })),
-          { id: NO_GROUP, description: `None of these subgroups fits; the message stays in ${chosen.group.name}.` }
-        ])
-        if (result.status === 'paused') return result
-        for (const { group } of eligible) {
-          const probability = Number(result.probabilities[group.id] ?? 0)
-          if (probability >= group.threshold / 100 && (!next || probability > next.confidence)) {
-            next = { group, confidence: probability, source: 'ai' }
-          }
+      const candidates = level.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
+      if (candidates.length) {
+        const asked = await ask(candidates, `None of these subgroups fits; the message stays in ${chosen.group.name}.`, classify)
+        if (asked.status === 'paused') return asked
+        for (const { group, probability } of asked.scored) {
+          if (probability >= group.threshold / 100 && (!next || probability > next.confidence)) next = { group, confidence: probability, source: 'ai' }
         }
       }
     }
@@ -326,152 +417,133 @@ async function refineMatch(
 }
 
 /**
- * Walks the tree level by level. Rules decide first and need no provider; otherwise one provider-neutral classification
- * over the level's groups plus "none". A group qualifies at or above its own threshold, and its subgroups are only
- * considered once it qualified.
+ * Rules decide first and need no provider, also the rules of subgroups. Otherwise the provider compares the top-level groups
+ * (see `askTopLevel`), a group qualifies at or above its own threshold, and its subgroups are only considered once it
+ * qualified. Mail no group is sure about goes to the fallback group when there is one.
  *
- * When `options.multiGroup` is enabled, all matching top-level rules are kept and the classifier still evaluates the
- * remaining top-level groups so an email can belong to multiple groups (up to `maxGroups`, default 3), including
- * strong runner-up or genuine multi-group probability splits.
+ * Without `multiGroup` exactly one group wins. With it, every ruled top-level group is kept and the provider still weighs the
+ * others (up to `maxGroups`), including strong runner-ups and genuine 50/50 splits.
  */
 export async function decideSmartGroup(
   groups: SmartGroup[],
-  message: { sender: string; contactIds: ReadonlySet<string> },
+  message: SmartGroupMessage,
   classify?: SmartGroupClassifier,
   options?: DecideSmartGroupOptions
 ): Promise<SmartGroupOutcome> {
   const rounded = (value: number) => Math.round(value * 1000) / 1000
-  if (options?.multiGroup) {
-    const maxGroups = Math.max(1, Math.min(MAX_GROUPS_PER_MESSAGE, options.maxGroups ?? MAX_GROUPS_PER_MESSAGE))
-    const ruledTop = groups.filter((group) => group.rules.some((rule) => ruleMatches(rule, message.sender, message.contactIds)))
-    const candidates: GroupMatch[] = ruledTop.slice(0, maxGroups).map((group) => ({ group, confidence: 1, source: 'rule' }))
-    let best: { group: SmartGroup; confidence: number } | undefined
+  const multi = options?.multiGroup === true
+  const maxGroups = multi ? Math.max(1, Math.min(MAX_GROUPS_PER_MESSAGE, options?.maxGroups ?? MAX_GROUPS_PER_MESSAGE)) : 1
+  const ruledTop = new Map<SmartGroup, SmartGroup>()
+  for (const group of groups) {
+    const ruled = group.rules.some((rule) => ruleMatches(rule, message)) ? group : ruledGroup(group.children, message)
+    if (ruled) ruledTop.set(group, ruled)
+  }
+  // Without several groups a rule on the group itself wins over one on another group's subgroup.
+  const ruled = multi ? [...ruledTop.values()] : [ruledGroup(groups, message)].filter((group): group is SmartGroup => Boolean(group))
+  const candidates: GroupMatch[] = ruled.slice(0, maxGroups).map((group) => ({ group, confidence: 1, source: 'rule' }))
+  let best: { group: SmartGroup; confidence: number } | undefined
+  let unsure = false
 
-    if (classify && candidates.length < maxGroups) {
-      const remainingTop = groups.filter((group) => !ruledTop.includes(group))
-      const eligible = remainingTop.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
-      if (eligible.length) {
-        const result = await classify([
-          ...eligible.map(({ group, description }) => ({ id: group.id, description })),
-          { id: NO_GROUP, description: 'None of these groups fits this message.' }
-        ])
-        if (result.status === 'paused') return result
-        const pNone = Number(result.probabilities[NO_GROUP] ?? 0)
-        const scored = eligible
-          .map(({ group }) => ({ group, probability: Number(result.probabilities[group.id] ?? 0) }))
-          .sort((a, b) => b.probability - a.probability)
-        if (scored[0] && scored[0].probability > 0) best = { group: scored[0].group, confidence: scored[0].probability }
-
+  if (classify && candidates.length < maxGroups) {
+    const asked = await askTopLevel(multi ? groups.filter((group) => !ruledTop.has(group)) : groups, classify)
+    if (asked?.status === 'paused') return asked
+    if (asked) {
+      unsure = true
+      const scored = [...asked.scored].sort((a, b) => b.probability - a.probability)
+      const top = scored[0]
+      if (top && top.probability > 0) best = { group: top.group, confidence: top.probability }
+      const qualified = scored.filter((entry) => entry.probability >= entry.group.threshold / 100)
+      if (!multi) {
+        if (qualified[0]) candidates.push({ group: qualified[0].group, confidence: qualified[0].probability, source: 'ai' })
+      } else {
         const slotsLeft = maxGroups - candidates.length
-        const aiPicks: GroupMatch[] = []
-        const top = scored[0]
-        if (top && top.probability >= top.group.threshold / 100) {
-          aiPicks.push({ group: top.group, confidence: top.probability, source: 'ai' })
-          if (slotsLeft > 1 && pNone <= 0.25) {
-            for (const runner of scored.slice(1)) {
-              if (aiPicks.length >= slotsLeft) break
-              const minRunner = Math.max(0.28, (runner.group.threshold / 100) * 0.55)
-              if (runner.probability >= minRunner) {
-                aiPicks.push({ group: runner.group, confidence: runner.probability, source: 'ai' })
-              }
-            }
+        if (top && qualified[0] === top) {
+          candidates.push({ group: top.group, confidence: top.probability, source: 'ai' })
+          if (asked.none <= 0.25) {
+            for (const runner of scored.slice(1).filter((entry) => entry.probability >= Math.max(0.28, (entry.group.threshold / 100) * 0.55)).slice(0, slotsLeft - 1)) candidates.push({ group: runner.group, confidence: runner.probability, source: 'ai' })
           }
-        } else if (slotsLeft >= 2 && scored.length >= 2 && pNone <= 0.2) {
+        } else if (slotsLeft >= 2 && scored.length >= 2 && asked.none <= 0.2) {
           const [first, second] = scored
           const minThreshold = Math.min(first.group.threshold, second.group.threshold) / 100
           if (first.probability >= 0.32 && second.probability >= 0.32 && first.probability + second.probability >= Math.max(0.72, minThreshold)) {
-            aiPicks.push(
-              { group: first.group, confidence: first.probability, source: 'ai' },
-              { group: second.group, confidence: second.probability, source: 'ai' }
-            )
+            for (const entry of [first, second]) candidates.push({ group: entry.group, confidence: entry.probability, source: 'ai' })
           }
         }
-        candidates.push(...aiPicks)
       }
-    }
-
-    const refined: GroupMatch[] = []
-    const seenIds = new Set<string>()
-    for (const candidate of candidates) {
-      const outcome = await refineMatch(candidate, message, classify)
-      if (outcome.status === 'paused') return outcome
-      if (!seenIds.has(outcome.match.group.id)) {
-        seenIds.add(outcome.match.group.id)
-        refined.push(outcome.match)
-      }
-    }
-    const primary = refined[0]
-    const categoryIds = refined.map((item) => item.group.id)
-    return {
-      status: 'decided',
-      categoryId: primary?.group.id ?? null,
-      categoryIds,
-      confidence: primary ? rounded(primary.confidence) : null,
-      source: primary?.source ?? null,
-      ...(!primary && best ? { best: { categoryId: best.group.id, confidence: rounded(best.confidence) } } : {})
     }
   }
 
-  let level = groups
-  let chosen: GroupMatch | undefined
-  let best: { group: SmartGroup; confidence: number } | undefined
-  for (let depth = 0; level.length && depth < SMART_GROUP_LIMITS.depth; depth++) {
-    let next: GroupMatch | undefined
-    const ruled = level.find(group => group.rules.some(rule => ruleMatches(rule, message.sender, message.contactIds)))
-    if (ruled) next = { group: ruled, confidence: 1, source: 'rule' }
-    else if (classify) {
-      const eligible = level.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
-      if (eligible.length) {
-        const result = await classify([
-          ...eligible.map(({ group, description }) => ({ id: group.id, description })),
-          { id: NO_GROUP, description: chosen ? `None of these subgroups fits; the message stays in ${chosen.group.name}.` : 'None of these groups fits this message.' }
-        ])
-        if (result.status === 'paused') return result
-        for (const { group } of eligible) {
-          const probability = Number(result.probabilities[group.id] ?? 0)
-          if (probability >= group.threshold / 100 && (!next || probability > next.confidence)) next = { group, confidence: probability, source: 'ai' }
-          if (depth === 0 && probability > 0 && (!best || probability > best.confidence)) best = { group, confidence: probability }
-        }
-      }
-    }
-    if (!next) break
-    chosen = next
-    level = next.group.children
+  const refined: GroupMatch[] = []
+  for (const candidate of candidates) {
+    const outcome = await refineMatch(candidate, findGroupPath(groups, candidate.group.id)!.length, message, classify)
+    if (outcome.status === 'paused') return outcome
+    if (!refined.some((match) => match.group.id === outcome.match.group.id)) refined.push(outcome.match)
   }
-  return { status: 'decided', categoryId: chosen?.group.id ?? null, confidence: chosen ? rounded(chosen.confidence) : null, source: chosen?.source ?? null,
-    ...(!chosen && best ? { best: { categoryId: best.group.id, confidence: rounded(best.confidence) } } : {}) }
+  const primary = refined[0]
+  const fallback = !primary && unsure ? fallbackGroup(groups) : undefined
+  return {
+    status: 'decided',
+    categoryId: primary?.group.id ?? fallback?.id ?? null,
+    ...(multi ? { categoryIds: primary ? refined.map((item) => item.group.id) : fallback ? [fallback.id] : [] } : {}),
+    confidence: primary ? rounded(primary.confidence) : null,
+    source: primary?.source ?? (fallback ? 'ai' : null),
+    ...(!primary && best ? { best: { categoryId: best.group.id, confidence: rounded(best.confidence) } } : {})
+  }
 }
 
 /** The labels a message can carry: a set's children, and every label that stands alone. */
 export const assignableLabels = (labels: SmartGroup[]): SmartGroup[] => labels.flatMap((label) => label.children.length ? label.children : [label])
 
+/** In a set that allows several labels, a label this likely beside a likelier one is asked about on its own. */
+const MANY_CANDIDATE = 0.1
+
 /**
- * Asks one question per label set ("which of these, or none?") and one per label that stands alone, so labels of different sets
- * never compete for the same probability. Within a set a sender rule decides first; otherwise the most likely label at or above its
- * own threshold wins.
+ * Asks one question per label set and one per label that stands alone, so labels of different sets never compete for the same
+ * probability. Labels the message cannot have (`skipAutomatic`, `skipGroups`) are left out before anything is asked, and a set
+ * with nothing left to ask costs no request. Within a set a sender rule decides first; otherwise by the set's `mode`:
+ * at most one label at or above its own threshold, every label that fits, exactly one, or the middle of an ordered scale.
  */
 export async function decideLabels(
   labels: SmartGroup[],
-  message: { sender: string; contactIds: ReadonlySet<string> },
+  message: SmartGroupMessage,
   classify?: SmartGroupClassifier
-): Promise<{ status: 'decided'; labelIds: string[] } | Extract<SmartGroupOutcome, { status: 'paused' }>> {
+): Promise<{ status: 'decided'; labelIds: string[] } | Paused> {
   const labelIds: string[] = []
+  const allowed = (label: SmartGroup): boolean => !(label.skipAutomatic && message.automatic) && !label.skipGroups?.some((id) => message.groupIds?.includes(id))
   for (const entry of labels) {
-    const set = entry.children.length ? entry.children : [entry]
-    const ruled = set.filter((label) => label.rules.some((rule) => ruleMatches(rule, message.sender, message.contactIds)))
-    if (ruled.length) { labelIds.push(...ruled.map((label) => label.id)); continue }
-    const eligible = classify ? set.map((label) => ({ label, description: groupAiDescription(label) })).filter((item) => Boolean(item.description)) : []
+    const set = (entry.children.length ? entry.children : [entry]).filter(allowed)
+    const exactlyOne = entry.mode === 'always' || entry.mode === 'scale'
+    const ruled = set.filter((label) => label.rules.some((rule) => ruleMatches(rule, message)))
+    if (ruled.length) { labelIds.push(...(exactlyOne ? ruled.slice(0, 1) : ruled).map((label) => label.id)); continue }
+    const eligible = classify ? set.map((group) => ({ group, description: groupAiDescription(group) })).filter((item) => Boolean(item.description)) : []
     if (!classify || !eligible.length) continue
-    const result = await classify([
-      ...eligible.map(({ label, description }) => ({ id: label.id, description })),
-      { id: NO_GROUP, description: 'None of these applies to this message.' }
-    ])
-    if (result.status === 'paused') return result
-    const best = eligible
-      .map(({ label }) => ({ label, probability: Number(result.probabilities[label.id] ?? 0) }))
-      .filter(({ label, probability }) => probability >= label.threshold / 100)
-      .sort((a, b) => b.probability - a.probability)[0]
-    if (best) labelIds.push(best.label.id)
+    if (exactlyOne) {
+      if (eligible.length === 1) { labelIds.push(eligible[0].group.id); continue }
+      const result = await classify(eligible.map(({ group, description }) => ({ id: group.id, description })))
+      if (result.status === 'paused') return result
+      const scored = eligible.map(({ group }) => ({ group, probability: Number(result.probabilities[group.id] ?? 0) }))
+      const half = scored.reduce((sum, item) => sum + item.probability, 0) / 2
+      let reached = 0
+      const pick = entry.mode === 'scale' ? scored.find((item) => (reached += item.probability) > half) : [...scored].sort((a, b) => b.probability - a.probability)[0]
+      if (pick) labelIds.push(pick.group.id)
+      continue
+    }
+    const asked = await ask(eligible, 'None of these applies to this message.', classify)
+    if (asked.status === 'paused') return asked
+    const scored = asked.scored.sort((a, b) => b.probability - a.probability)
+    const top = scored[0].probability >= scored[0].group.threshold / 100 ? scored[0] : undefined
+    if (entry.mode !== 'many') {
+      const best = top ?? scored.find(({ group, probability }) => probability >= group.threshold / 100)
+      if (best) labelIds.push(best.group.id)
+      continue
+    }
+    if (top) labelIds.push(top.group.id)
+    for (const { group, probability } of scored) {
+      if (group === top?.group || probability < MANY_CANDIDATE || !top && asked.none >= 0.6) continue
+      const single = await ask([eligible.find((item) => item.group === group)!], `${group.name} does not apply to this message.`, classify)
+      if (single.status === 'paused') return single
+      if (single.scored[0].probability >= group.threshold / 100) labelIds.push(group.id)
+    }
   }
   return { status: 'decided', labelIds: normalizeLabelIds(labelIds) }
 }
@@ -484,7 +556,12 @@ function semanticGroups(groups: SmartGroup[]): unknown[] {
     decision: group.decision,
     threshold: group.threshold,
     rules: group.rules,
-    children: semanticGroups(group.children)
+    children: semanticGroups(group.children),
+    branch: group.branch,
+    fallback: group.fallback,
+    mode: group.mode,
+    skipAutomatic: group.skipAutomatic,
+    skipGroups: group.skipGroups
   }))
 }
 
@@ -695,12 +772,14 @@ export async function countLabelledMessages(pluginApi: Pick<ValleyPluginApi, 'da
   return counts
 }
 
-/** "Always put mail from" chips: `name@domain` (address), `@domain` (domain), `contact:<id>:<name>` (Contacts entry). */
-export const ruleChip = (rule: SmartGroupRule): string => rule.kind === 'contact' ? `contact:${encodeURIComponent(rule.contactId)}:${rule.label}` : rule.kind === 'domain' ? `@${rule.value}` : rule.value
+/** "Always put mail from" chips: `name@domain` (address), `@domain` (domain), `contact:<id>:<name>` (Contacts entry), `group:<name>` (Contacts group). */
+export const ruleChip = (rule: SmartGroupRule): string => rule.kind === 'contactGroup' ? `group:${rule.value}` : rule.kind === 'contact' ? `contact:${encodeURIComponent(rule.contactId)}:${rule.label}` : rule.kind === 'domain' ? `@${rule.value}` : rule.value
 export function chipRule(chip: string): SmartGroupRule | null {
   const value = chip.trim()
   const contact = /^contact:([^:]+):(.*)$/.exec(value)
   if (contact) return { kind: 'contact', contactId: decodeURIComponent(contact[1]), label: contact[2] }
+  const contactGroup = /^group:\s*(.+)$/i.exec(value)
+  if (contactGroup) return { kind: 'contactGroup', value: contactGroup[1].trim().slice(0, SMART_GROUP_LIMITS.name) }
   const lower = value.toLowerCase().replace(/^mailto:/, '')
   if (/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(lower)) return { kind: 'address', value: lower }
   if (/^@?[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(lower)) return { kind: 'domain', value: lower.replace(/^@/, '') }

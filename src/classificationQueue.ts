@@ -1,8 +1,9 @@
 import { CONTACTS_DIRECTORY_V1, type ContactDirectoryEntry, type ValleyPluginApi } from '@valley/plugin-sdk'
 import type { DatasetPage, DatasetRecord, DatasetWhere } from '@valley/plugin-sdk/datasets'
+import { readAutomationHeaders } from './backend/automation'
 import { digest } from './backend/identity'
 import { MAX_GROUPS_PER_MESSAGE, messageCategoryProjection, normalizeCategoryIds, normalizeLabelIds } from './backend/categories'
-import { accountRevision, assignableLabels, decideLabels, decideSmartGroup, descendantIds, hasRules, resolveClassifierModel, senderAddress, type SmartGroupsConfig, type SmartGroupsStore } from './smartGroups'
+import { accountRevision, assignableLabels, decideLabels, decideSmartGroup, descendantIds, fallbackGroup, findGroupPath, hasRules, resolveClassifierModel, senderAddress, type SmartGroupsConfig, type SmartGroupsStore } from './smartGroups'
 import { formatVcfContactForAi, type VcfContactsStore } from './vcfContacts'
 
 export interface ClassificationProgress { pending: number; completed: number; failed: number; paused?: 'unavailable' | 'rate-limited'; error?: string }
@@ -10,6 +11,7 @@ export type AccountClassificationScope = 'inbox-ungrouped' | 'all-ungrouped' | '
 const configurationKey = '_configuration'
 
 const AUTOMATED_LOCAL_PART = /^(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|bounce|notifications?|alerts?|updates?|news|newsletter|digest|marketing|promo|promotions?|offers?|deals?|sales|campaigns?|info|hello|team|support|billing|invoices?|receipts?|orders?|shipping|dispatch|security|verify|account|admin|automated|bot)([+.0-9_-]|$)/i
+const MACHINE_LOCAL_PART = /^(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?|notifications?|newsletters?|automated)([+.0-9_-]|$)/i
 const UNSUBSCRIBE_HINT = /\b(unsubscribe|manage\s+(your\s+)?(email\s+)?(preferences|subscriptions)|opt[\s-]?out|view\s+(this\s+email\s+)?in\s+(your\s+)?browser|abbestellen|abmelden|se\s+d[eé]sabonner|darse\s+de\s+baja)\b/i
 
 const HTML_ENTITIES: Record<string, string> = {
@@ -56,6 +58,15 @@ export function cleanTextForClassification(text: unknown, html: unknown): string
     .trim()
 }
 
+/** Whether a machine sent the message, from its headers and sender alone. A mailing list is not one: people write to it. */
+export function isAutomaticMail(message: DatasetRecord, sender: string): boolean {
+  const headers = readAutomationHeaders(message.automationHeaders)
+  if (headers?.autoSubmitted.some((value) => !/^no\b/i.test(value.trim()))) return true
+  if (headers?.precedence.some((value) => /\b(bulk|junk)\b/i.test(value))) return true
+  const at = sender.lastIndexOf('@')
+  return at > 0 && MACHINE_LOCAL_PART.test(sender.slice(0, at))
+}
+
 export function buildClassificationInput(
   message: DatasetRecord,
   sender: string,
@@ -70,7 +81,9 @@ export function buildClassificationInput(
   const localPart = at > 0 ? sender.slice(0, at) : ''
   const senderDomain = at > 0 ? sender.slice(at + 1) : ''
   const hasUnsubscribe = UNSUBSCRIBE_HINT.test(body) || (typeof message.html === 'string' && UNSUBSCRIBE_HINT.test(message.html))
-  const automatedSender = Boolean(localPart && AUTOMATED_LOCAL_PART.test(localPart))
+  const automatic = isAutomaticMail(message, sender)
+  const automatedSender = automatic || Boolean(localPart && AUTOMATED_LOCAL_PART.test(localPart))
+  const mailingList = Boolean(readAutomationHeaders(message.automationHeaders)?.listId.length)
 
   return JSON.stringify({
     sender: from,
@@ -81,6 +94,8 @@ export function buildClassificationInput(
     hasAttachments: message.hasAttachments === true,
     signals: {
       automatedSender,
+      sentByMachine: automatic,
+      mailingList,
       hasUnsubscribe
     },
     senderContact: senderContact ?? { known: false },
@@ -123,14 +138,14 @@ export function createClassificationQueue(
     }
     return { groups, labels, model, multiGroup: settings.multiGroup, revision, usable: sorts && (Boolean(model) || hasRules([...groups, ...labels])), marker: await assignments.read(key), key }
   }
-  const resolveSenderInfo = async (sender: string): Promise<{ contactIds: Set<string>; aiContact?: Record<string, unknown> }> => {
-    const ids = new Set<string>()
+  const resolveSenderInfo = async (sender: string): Promise<{ contactIds: Set<string>; contactGroups: Set<string>; aiContact?: Record<string, unknown> }> => {
+    const ids = new Set<string>(), contactGroups = new Set<string>()
     let aiContact: Record<string, unknown> | undefined
-    if (!sender) return { contactIds: ids }
+    if (!sender) return { contactIds: ids, contactGroups }
     if (vcf) {
       await vcf.ready()
       const vcfMatches = vcf.resolveEmail(sender)
-      for (const contact of vcfMatches) ids.add(contact.id)
+      for (const contact of vcfMatches) { ids.add(contact.id); for (const name of contact.groups) contactGroups.add(name.trim().toLowerCase()) }
       aiContact = formatVcfContactForAi(vcfMatches, sender)
     }
     const provider = api.interop.services.providers(CONTACTS_DIRECTORY_V1)[0]
@@ -150,7 +165,7 @@ export function createClassificationQueue(
         }
       }
     }
-    return { contactIds: ids, aiContact }
+    return { contactIds: ids, contactGroups, aiContact }
   }
   // Groups and labels the user set stay; a message is settled once nothing is left to decide.
   const settled = (assignment: DatasetRecord | null | undefined, labels: readonly unknown[]): boolean => assignment?.manual === true && (!labels.length || assignment.labelsManual === true)
@@ -184,14 +199,16 @@ export function createClassificationQueue(
       await jobs.update({ id }, { status: 'running', requestId, error: null, startedAt: new Date().toISOString() }, { expected: [{ dataset: 'classification_jobs', key: { id }, revision: claimed.revision }] })
       ownsJob = true; requests.set(id, requestId)
       const sender = senderAddress(String(message.from ?? ''))
-      const { contactIds, aiContact } = await resolveSenderInfo(sender)
+      const { contactIds, contactGroups, aiContact } = await resolveSenderInfo(sender)
       const input = buildClassificationInput(message, sender, aiContact)
       const model = config.model
       const classify = model ? (categories: { id: string; description: string }[]) => api.ai.classify({ ...model, requestId, input, categories }) : undefined
       const keepGroups = assignment.value?.manual === true
       const keepLabels = !config.labels.length || assignment.value?.labelsManual === true
-      const result = keepGroups ? null : await decideSmartGroup(config.groups, { sender, contactIds }, classify, { multiGroup: config.multiGroup, maxGroups: MAX_GROUPS_PER_MESSAGE })
-      const labelled = keepLabels || result?.status === 'paused' || disposed || stopped ? null : await decideLabels(config.labels, { sender, contactIds }, classify)
+      const result = keepGroups ? null : await decideSmartGroup(config.groups, { sender, contactIds, contactGroups }, classify, { multiGroup: config.multiGroup, maxGroups: MAX_GROUPS_PER_MESSAGE })
+      const pickedIds = result?.status === 'decided' ? normalizeCategoryIds(result.categoryIds, result.categoryId) : normalizeCategoryIds(assignment.value?.categoryIds, assignment.value?.categoryId)
+      const groupIds = pickedIds.flatMap(groupId => findGroupPath(config.groups, groupId)?.map(group => group.id) ?? [])
+      const labelled = keepLabels || result?.status === 'paused' || disposed || stopped ? null : await decideLabels(config.labels, { sender, contactIds, contactGroups, automatic: isAutomaticMail(message, sender), groupIds }, classify)
       if (disposed || stopped) { await jobs.update({ id }, { status: 'cancelled' }); return }
       const pause = result?.status === 'paused' ? result : labelled?.status === 'paused' ? labelled : null
       if (pause) {
@@ -284,10 +301,12 @@ export function createClassificationQueue(
     if (!config.usable) return 0
     const collected: { id: string; contentRevision: string }[] = []
     let cursor: string | undefined
+    // Mail in the fallback group is still waiting for a group.
+    const fallbackIds = [fallbackGroup(config.groups)?.id].filter((id): id is string => Boolean(id))
     const where: DatasetWhere = {
       accountId,
       isSpam: false,
-      ...(scope !== 'reclassify' ? config.labels.length ? { or: [{ categoryId: { isNull: true } }, { labelKeys: { isNull: true } }] } : { categoryId: { isNull: true } } : {}),
+      ...(scope !== 'reclassify' ? { or: [{ categoryId: { isNull: true } }, ...(fallbackIds.length ? [{ categoryId: { in: fallbackIds } }] : []), ...(config.labels.length ? [{ labelKeys: { isNull: true } }] : [])] } : {}),
       ...(scope === 'inbox-ungrouped'
         ? { exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { folder: 'INBOX', excluded: false, spam: false } } }
         : { exists: { dataset: 'folder_messages', on: { id: 'messageId', accountId: 'accountId' }, where: { excluded: false, spam: false } } })
@@ -417,8 +436,17 @@ export function createClassificationQueue(
   // A removed group leaves no messages on its id: they go back to ungrouped (also manual ones) and can be sorted again.
   const groupIds = (config: SmartGroupsConfig): Map<string, Set<string>> => new Map(Object.entries(config.accounts).map(([accountId, account]) => [accountId, new Set([...account?.groups ?? [], ...account?.labels ?? []].flatMap(descendantIds))]))
   let known: Map<string, Set<string>> | undefined
+  // While an account switches to the ready-made set, its retired groups hand their messages (manual picks included) to their successors.
+  const successors = new Map<string, ReadonlyMap<string, string>>()
   const forget = (accountId: string, removed: string[]) => serialize(async () => {
-    const removedSet = new Set(removed)
+    const removedSet = new Set(removed), heirs = successors.get(accountId)
+    const account = smartGroups.get().accounts[accountId]
+    const existing = new Set([...account?.groups ?? [], ...account?.labels ?? []].flatMap(descendantIds))
+    const keep = (ids: string[]): string[] => ids.flatMap(id => {
+      if (!removedSet.has(id)) return [id]
+      const heir = heirs?.get(id)
+      return heir && existing.has(heir) ? [heir] : []
+    })
     const where: DatasetWhere = {
       accountId,
       or: [
@@ -437,11 +465,11 @@ export function createClassificationQueue(
         const id = String(row.id)
         const assignmentRow = existingAssignments.get(id)
         const currentIds = normalizeCategoryIds(assignmentRow?.categoryIds ?? row.categoryIds, assignmentRow?.categoryId ?? row.categoryId)
-        const remaining = currentIds.filter((groupId) => !removedSet.has(groupId))
+        const remaining = normalizeCategoryIds(keep(currentIds))
         const currentLabels = normalizeLabelIds(assignmentRow?.labelIds ?? row.labelIds)
-        const labelIds = currentLabels.filter((labelId) => !removedSet.has(labelId))
+        const labelIds = normalizeLabelIds(keep(currentLabels))
         if (assignmentRow) {
-          if (remaining.length === currentIds.length) {
+          if (remaining.join('|') === currentIds.join('|')) {
             await assignments.upsert({ ...assignmentRow, labelIds: labelIds.length ? labelIds : null, revision: Number(assignmentRow.revision ?? 0) + 1 })
           } else if (remaining.length) {
             await assignments.upsert({
@@ -474,6 +502,7 @@ export function createClassificationQueue(
     }
     if (!disposed) await refresh()
   })
+  let forgetting: Promise<unknown> = Promise.resolve()
   const watchGroups = () => {
     void smartGroups.ready.then(() => {
       if (disposed) return
@@ -483,14 +512,24 @@ export function createClassificationQueue(
       if (!previous) return
       for (const [accountId, ids] of previous) {
         const removed = [...ids].filter(id => !next.get(accountId)?.has(id))
-        if (removed.length) void forget(accountId, removed).catch(reason => { error = String(reason); void report() })
+        if (removed.length) forgetting = Promise.all([forgetting, forget(accountId, removed).catch(reason => { error = String(reason); void report() })])
       }
     })
   }
   watchGroups()
   const offGroups = smartGroups.subscribe(watchGroups)
+  /** Runs a change of the account's groups; messages of removed groups move to their successors instead of becoming ungrouped. */
+  const succeed = async (accountId: string, heirs: ReadonlyMap<string, string>, change: () => Promise<void>): Promise<void> => {
+    successors.set(accountId, heirs)
+    try {
+      await change()
+      await smartGroups.ready
+      await Promise.resolve()
+      await forgetting
+    } finally { successors.delete(accountId) }
+  }
   return {
-    enqueue, enqueueRecent, enqueueAccount, assign, assignCategories, assignLabels, replied,
+    succeed, enqueue, enqueueRecent, enqueueAccount, assign, assignCategories, assignLabels, replied,
     reset: async (id: string) => { await assignCategories(id, [], false, true); const stale = await jobs.query({ where: { messageId: id, status: { notIn: ['running', 'queued'] } }, limit: 1000 }); if (stale.rows.length) await jobs.updateMany(stale.rows.map(row => ({ key: { id: String(row.id) }, values: { status: 'queued', error: null } }))); await enqueue([id]); void pump() },
     retry: () => { paused = undefined; error = undefined; stopped = false; if (timer) clearTimeout(timer); void pump() },
     cancel: async () => {

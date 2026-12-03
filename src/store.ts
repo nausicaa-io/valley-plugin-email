@@ -5,7 +5,7 @@ import { createContactResolution } from './contactResolution'
 import { createEmailProjections } from './projections'
 import { createClassificationQueue, type AccountClassificationScope, type ClassificationProgress } from './classificationQueue'
 import { createSmartGroupsStore, currentGroupFilter, groupFilter, labelQuery, type SmartGroupsStore } from './smartGroups'
-import { starterGroups, starterLabels } from './groupCatalog'
+import { readyMadeAccount, starterGroups, starterLabels } from './groupCatalog'
 import { createVcfContactsStore, type VcfContactsStore } from './vcfContacts'
 import { createSyncController } from './syncController'
 import { createAccountsController } from './accountsController'
@@ -98,6 +98,8 @@ export interface EmailStore {
   resetCategory(id: string): Promise<void>
   classifyExisting(ids: string[]): Promise<void>
   classifyAccount(accountId: string, scope: AccountClassificationScope): Promise<number>
+  /** Replaces the account's groups and labels with the ready-made set; own groups, sender rules and manual picks stay. */
+  applyReadyMadeGroups(accountId: string): Promise<void>
   classifyAllAccounts(scope: AccountClassificationScope): Promise<number>
   retryClassification(): void
   cancelClassification(): Promise<void>
@@ -289,6 +291,15 @@ function createStore(api: ValleyPluginApi): EmailStore {
       let total = 0
       for (const account of state.accounts) total += await classification.enqueueAccount(account.id, scope)
       return total
+    },
+    applyReadyMadeGroups: async (accountId) => {
+      const current = smartGroups.get().accounts[accountId]
+      if (!current) return
+      await classification.succeed(accountId, readyMadeAccount(current, uiText).heirs, () => smartGroups.update((draft) => {
+        const account = draft.accounts[accountId]
+        if (account) draft.accounts[accountId] = readyMadeAccount(account, uiText).account
+        draft.multiGroup = false
+      }))
     },
     retryClassification: classification.retry, cancelClassification: classification.cancel,
     startCompose, updateDraft, saveDraft, cancelCompose, closeCompose, revertCompose, send, flushDraft: draftController.flush,
