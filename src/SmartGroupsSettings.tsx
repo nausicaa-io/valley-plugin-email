@@ -157,15 +157,16 @@ export const SmartGroupsSettings: React.FC = () => {
       if (config.labels) void countLabelledMessages(api, [targetAccountId]).then((counted) => { if (active) setLabelCounts(counted) }, () => {})
     }
     load()
-    const off = messages.subscribe(load)
-    return () => { active = false; off() }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const off = messages.subscribe(() => { timer ??= setTimeout(() => { timer = undefined; load() }, 300) })
+    return () => { active = false; if (timer) clearTimeout(timer); off() }
   }, [config.enabled, config.labels, account?.id, groups])
 
   const edit: Edit = change => {
     if (account) update(draft => { const entry = draft.accounts[account.id]; draft.accounts[account.id] = { ...entry, groups: change(entry?.groups ?? []) } })
   }
   const editLabels: Edit = change => {
-    if (account) update(draft => { const entry = draft.accounts[account.id]; draft.accounts[account.id] = { groups: entry?.groups ?? [], labels: change(entry?.labels ?? []) } })
+    if (account) update(draft => { const entry = draft.accounts[account.id]; draft.accounts[account.id] = { ...entry, groups: entry?.groups ?? [], labels: change(entry?.labels ?? []) } })
   }
 
   const resolveContactChip = React.useCallback(async (value: string): Promise<string> => {

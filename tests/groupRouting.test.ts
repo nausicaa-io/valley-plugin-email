@@ -6,7 +6,7 @@ import en from '../locales/en.json'
 import { emailStoreContext, mergeFolder } from '../src/backend/cache'
 import { createClassificationQueue, isAutomaticMail } from '../src/classificationQueue'
 import { readyMadeAccount, starterGroups, starterLabels, usesOlderSet } from '../src/groupCatalog'
-import { chipRule, createSmartGroupsStore, decideLabels, decideSmartGroup, findGroupPath, flattenGroups, normalizeAccount, ruleChip, type SmartGroup, type SmartGroupClassifier } from '../src/smartGroups'
+import { chipRule, createSmartGroupsStore, decideLabels, decideSmartGroup, findGroupPath, flattenGroups, normalizeAccount, plannedQuestions, PRESET_VERSION, ruleChip, type SmartGroup, type SmartGroupClassifier } from '../src/smartGroups'
 
 const t = (key: string): string => (en as Record<string, string>)[key] ?? key
 const group = (id: string, extra: Partial<SmartGroup> = {}): SmartGroup => ({ id, name: id, decision: `${id} mail`, threshold: 65, rules: [], children: [], ...extra })
@@ -141,7 +141,9 @@ describe('the ready-made set', () => {
     for (const { group: item, parentId } of flattenGroups(account.groups)) if (!item.fallback) expect(item.decision, item.id + parentId).not.toMatch(/^$|^email\./)
     expect(Math.max(...flattenGroups(account.groups).map((entry) => entry.depth))).toBe(1)
     for (const label of flattenGroups(account.labels!)) for (const id of label.group.skipGroups ?? []) expect(findGroupPath(account.groups, id), id).toBeDefined()
-    expect(usesOlderSet(account)).toBe(false)
+    expect(usesOlderSet({ ...account, preset: PRESET_VERSION })).toBe(false)
+    expect(usesOlderSet(account)).toBe(true)
+    expect(usesOlderSet({ groups: [group('g-own')] })).toBe(false)
   })
 
   it('replaces an older set but keeps own groups and every sender', () => {
@@ -205,5 +207,37 @@ describe('switching an account', () => {
     // Removing a group afterwards leaves its mail ungrouped again.
     await store.update((draft) => { draft.accounts.forest.groups = draft.accounts.forest.groups.map((item) => item.id === 'apps' ? { ...item, children: item.children.filter((child) => child.id !== 'apps-files') } : item) })
     await vi.waitFor(async () => expect(await messages.get({ id: second })).toMatchObject({ categoryId: null }))
+  })
+})
+
+describe('planned questions', () => {
+  it('cover every question a decision asks about a message of the ready-made set', async () => {
+    const groups = starterGroups(t), labels = starterLabels(t)
+    let seed = 7
+    const random = (): number => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
+    for (let round = 0; round < 300; round++) {
+      const message = { ...nobody, automatic: round % 2 === 0 }
+      const planned = new Set(plannedQuestions(groups, labels, message).map((question) => JSON.stringify(question)))
+      const missing: string[] = []
+      const classify: SmartGroupClassifier = async (categories) => {
+        if (!planned.has(JSON.stringify(categories))) missing.push(categories.map((item) => item.id).join())
+        const top = Math.floor(random() * categories.length), sure = 0.5 + random() / 2
+        const probabilities = Object.fromEntries(categories.map((item, index) => [item.id, index === top ? sure : (1 - sure) / Math.max(1, categories.length - 1)]))
+        return { status: 'completed', categoryId: categories[top].id, confidence: sure, probabilities, model: 'fixture' }
+      }
+      const result = await decideSmartGroup(groups, message, classify)
+      const id = result.status === 'decided' ? result.categoryId : null
+      await decideLabels(labels, { ...message, groupIds: id ? findGroupPath(groups, id)!.map((item) => item.id) : [] }, classify)
+      expect(missing).toEqual([])
+      expect(planned.size).toBeLessThanOrEqual(40)
+    }
+  })
+
+  it('leave out what a sender rule or an earlier decision settles', () => {
+    const groups = starterGroups(t), labels = starterLabels(t)
+    const sister = { sender: 'sister@mail.example', contactIds: new Set<string>(), contactGroups: new Set(['family']) }
+    expect(plannedQuestions(groups, [], sister)).toEqual([])
+    expect(plannedQuestions(groups, labels, { ...nobody, groupIds: ['ads'] }, { groups: false }).map((question) => question[0].id)).toEqual(['label-reading-later'])
+    expect(plannedQuestions(groups, labels, nobody, { labels: false }).flat().some((item) => item.id.startsWith('label-'))).toBe(false)
   })
 })

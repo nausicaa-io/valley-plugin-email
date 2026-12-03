@@ -52,21 +52,21 @@ describe('Smart groups settings', () => {
     await waitFor(async () => expect(Object.keys((await file(mock)).accounts)).toEqual(['forest', 'wetland']))
     const starters = (await file(mock)).accounts.forest.groups
     expect(starters.map((group: { name: string; icon?: string; color?: string; children: { name: string }[] }) => [group.name, group.icon, group.color, group.children.map(child => child.name)])).toEqual([
-      ['Security & Account', 'shield', 'palette:red', ['Verification codes (2FA)', 'Sign-in & security alerts', 'Account & password changes']],
-      ['Personal', 'user', 'palette:blue', ['Family', 'Friends', 'Invitations & Events', 'Photos & memories']],
-      ['Work', 'briefcase', 'palette:indigo', ['Projects & clients', 'Meetings', 'Jobs & Applications']],
-      ['School & Study', 'graduation-cap', 'palette:violet', ['Courses & Assignments', 'Exams & Grades']],
-      ['Finance', 'landmark', 'palette:forest', ['Bank & Cards', 'Bills, invoices & receipts', 'Subscriptions', 'Investments', 'Taxes', 'Insurance', 'Donations']],
-      ['Shopping & Orders', 'package', 'palette:amber', ['Order confirmations', 'Shipping & deliveries', 'Ready for pickup', 'Returns, refunds & claims']],
-      ['Travel', 'plane', 'palette:cyan', ['Flights', 'Trains & Transit', 'Hotels & Stays', 'Cars & Rides']],
-      ['Home', 'home', 'palette:sand', ['Rent & housing', 'Utilities & Internet', 'Repairs & Services']],
-      ['Health', 'activity', 'palette:rose', ['Medical appointments', 'Results & Prescriptions', 'Fitness & Sport']],
-      ['Food & Dining', 'utensils', 'palette:coral', ['Food delivery & Groceries', 'Restaurants', 'Recipes']],
-      ['Official & Legal', 'scale', 'palette:slate', ['Government', 'Contracts & Legal']],
-      ['Entertainment', 'film', 'palette:magenta', ['Event tickets', 'Streaming & Media', 'Games']],
-      ['Apps & Tech', 'bell', 'palette:muted-blue', ['Developer & DevOps', 'Customer support', 'Shared files & docs', 'Updates & Terms']],
-      ['Social & Communities', 'message-square', 'palette:sky', ['Messages & Mentions', 'Activity & notifications', 'Communities & Forums']],
-      ['Marketing & Newsletters', 'megaphone', 'palette:orange', ['Promotions & deals', 'Newsletters & digests', 'Surveys & Reviews']],
+      ['Security & Account', 'shield', 'palette:red', ['Verification codes (2FA)', 'Sign-in & security alerts', 'Account & password changes', 'Terms & privacy updates']],
+      ['Personal', 'user', 'palette:blue', ['Family', 'Friends', 'Invitations & events', 'Photos & memories']],
+      ['Work', 'briefcase', 'palette:indigo', ['Projects & clients', 'Meetings', 'Jobs & applications']],
+      ['School & Study', 'graduation-cap', 'palette:violet', ['Courses & assignments', 'Exams & grades']],
+      ['Finance', 'landmark', 'palette:forest', ['Banking & cards', 'Bills, invoices & receipts', 'Subscriptions', 'Investments', 'Taxes', 'Insurance', 'Donations']],
+      ['Shopping & Orders', 'package', 'palette:amber', ['Order confirmations', 'Shipping & deliveries', 'Ready for pickup', 'Returns & refunds', 'Complaints & disputes']],
+      ['Travel', 'plane', 'palette:cyan', ['Flights', 'Trains & transit', 'Hotels & stays', 'Cars & rides']],
+      ['Home', 'home', 'palette:sand', ['Rent & housing', 'Utilities & internet', 'Repairs & services']],
+      ['Health', 'activity', 'palette:rose', ['Medical appointments', 'Results & prescriptions', 'Fitness & sport']],
+      ['Food & Dining', 'utensils', 'palette:coral', ['Food delivery & groceries', 'Restaurants', 'Recipes']],
+      ['Official & Legal', 'scale', 'palette:slate', ['Government', 'Contracts & legal']],
+      ['Entertainment', 'film', 'palette:magenta', ['Event tickets', 'Streaming & media', 'Games']],
+      ['Apps & Tech', 'bell', 'palette:muted-blue', ['Developer & DevOps', 'Customer support', 'Shared files & docs', 'Product updates']],
+      ['Social & Communities', 'message-square', 'palette:sky', ['Messages & mentions', 'Activity & notifications', 'Communities & forums']],
+      ['Marketing & Newsletters', 'megaphone', 'palette:orange', ['Promotions & deals', 'Newsletters & digests', 'Surveys & reviews']],
       ['Needs review', 'eye', 'palette:gray', []]
     ])
 
@@ -83,7 +83,7 @@ describe('Smart groups settings', () => {
     expect(screen.getByRole('combobox', { name: 'Account' })).toHaveValue('forest')
     // A long tree starts with its groups only, each naming its subgroups, and every row is closed.
     expect(screen.queryByRole('button', { name: 'Edit Shipping & deliveries' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Edit Shopping & Orders' })).toHaveTextContent('Order confirmations, Shipping & deliveries, Ready for pickup, Returns, refunds & claims')
+    expect(screen.getByRole('button', { name: 'Edit Shopping & Orders' })).toHaveTextContent('Order confirmations, Shipping & deliveries, Ready for pickup, Returns & refunds, Complaints & disputes')
     fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
     expect(screen.getByRole('button', { name: 'Edit Shipping & deliveries' })).toBeInTheDocument()
     expect(screen.queryByRole('slider', { name: /How sure/ })).toBeNull()
@@ -132,7 +132,7 @@ describe('Smart groups settings', () => {
     // The row menu removes Security & Account, but only after a confirmation that says what happens to its mail.
     const confirm = vi.mocked(mock.api.ui.confirm)
     fireEvent.contextMenu(screen.getByRole('button', { name: 'Edit Security & Account' }))
-    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Remove Security & Account?', message: expect.stringContaining('3 subgroups') })))
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Remove Security & Account?', message: expect.stringContaining('4 subgroups') })))
     expect((await groupsOf()).some(group => group.name === 'Security & Account')).toBe(true)
     confirm.mockResolvedValueOnce('remove')
     fireEvent.click(screen.getByRole('button', { name: 'More for Security & Account' }))
@@ -143,8 +143,8 @@ describe('Smart groups settings', () => {
     const gallery = screen.getByRole('group', { name: 'Ready-made groups' })
     fireEvent.click(within(gallery).getByRole('button', { name: 'Add Verification codes (2FA)' }))
     await waitFor(async () => expect((await groupsOf()).at(-1)).toMatchObject({ id: 'security', children: [{ id: 'security-codes' }] }))
-    fireEvent.click(within(gallery).getByRole('button', { name: 'Security & Account: Add 2 missing' }))
-    await waitFor(async () => expect((await groupsOf()).at(-1)!.children.map(child => child.id)).toEqual(['security-codes', 'security-logins', 'security-account']))
+    fireEvent.click(within(gallery).getByRole('button', { name: 'Security & Account: Add 3 missing' }))
+    await waitFor(async () => expect((await groupsOf()).at(-1)!.children.map(child => child.id)).toEqual(['security-codes', 'security-logins', 'security-account', 'security-terms']))
     fireEvent.click(within(gallery).getByRole('button', { name: 'Add all missing' }))
     await waitFor(async () => expect((await groupsOf()).map(group => group.id)).toEqual(expect.arrayContaining(['school', 'home', 'official', 'entertainment', 'review'])))
     expect(new Set((await groupsOf()).map(group => group.id)).size).toBe(16)

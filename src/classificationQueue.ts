@@ -3,12 +3,21 @@ import type { DatasetPage, DatasetRecord, DatasetWhere } from '@valley/plugin-sd
 import { readAutomationHeaders } from './backend/automation'
 import { digest } from './backend/identity'
 import { MAX_GROUPS_PER_MESSAGE, messageCategoryProjection, normalizeCategoryIds, normalizeLabelIds } from './backend/categories'
-import { accountRevision, assignableLabels, decideLabels, decideSmartGroup, descendantIds, fallbackGroup, findGroupPath, hasRules, resolveClassifierModel, senderAddress, type SmartGroupsConfig, type SmartGroupsStore } from './smartGroups'
+import type { AiClassificationResult, AiModelRef } from '@valley/plugin-sdk/ai'
+import { accountRevision, assignableLabels, decideLabels, decideSmartGroup, descendantIds, fallbackGroup, findGroupPath, hasRules, plannedQuestions, resolveClassifierModel, senderAddress, type SmartGroupsConfig, type SmartGroupsStore } from './smartGroups'
 import { formatVcfContactForAi, type VcfContactsStore } from './vcfContacts'
 
 export interface ClassificationProgress { pending: number; completed: number; failed: number; paused?: 'unavailable' | 'rate-limited'; error?: string }
 export type AccountClassificationScope = 'inbox-ungrouped' | 'all-ungrouped' | 'reclassify'
 const configurationKey = '_configuration'
+
+/** Messages decided at the same time; the host allows a plugin 16 AI requests. */
+const CONCURRENCY = 14
+const REFRESH_DELAY = 250
+const REPORT_DELAY = 120
+/** Optional since SDK 8.13; an older host refuses the field and a provider that takes one question per request leaves the answers out. */
+type Answers = { questions?: Record<string, { categoryId: string; confidence: number; probabilities: Record<string, number> }> }
+type Classify = (categories: { id: string; description: string }[]) => Promise<AiClassificationResult>
 
 const AUTOMATED_LOCAL_PART = /^(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|bounce|notifications?|alerts?|updates?|news|newsletter|digest|marketing|promo|promotions?|offers?|deals?|sales|campaigns?|info|hello|team|support|billing|invoices?|receipts?|orders?|shipping|dispatch|security|verify|account|admin|automated|bot)([+.0-9_-]|$)/i
 const MACHINE_LOCAL_PART = /^(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?|notifications?|newsletters?|automated)([+.0-9_-]|$)/i
@@ -33,7 +42,7 @@ const HTML_ENTITIES: Record<string, string> = {
 export function cleanTextForClassification(text: unknown, html: unknown): string {
   const plain = typeof text === 'string' && text.trim() ? text : ''
   const raw = plain || (typeof html === 'string'
-    ? html
+    ? html.slice(0, 400_000)
       .replace(/<!--[\s\S]*?-->/g, ' ')
       .replace(/<(head|style|script|noscript|svg|title)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
       .replace(/<(br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, '\n')
@@ -117,6 +126,44 @@ export function createClassificationQueue(
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined
   let paused: ClassificationProgress['paused'], error: string | undefined
   let mutation = Promise.resolve()
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined, reportTimer: ReturnType<typeof setTimeout> | undefined
+  // A run of decisions redraws the list and the progress a few times a second instead of once per message.
+  const refreshSoon = (): void => { refreshTimer ??= setTimeout(() => { refreshTimer = undefined; if (!disposed) void refresh().catch(reason => { error = String(reason) }) }, REFRESH_DELAY) }
+  const reportSoon = (): void => {
+    if (!active.size) { void report(); return }
+    reportTimer ??= setTimeout(() => { reportTimer = undefined; void report() }, REPORT_DELAY)
+  }
+  const revisions = new WeakMap<object, Map<string, Promise<string>>>()
+  const revisionOf = (accountId: string, model: AiModelRef | undefined): Promise<string> => {
+    const settings = smartGroups.get(), account = settings.accounts[accountId]
+    const known = revisions.get(settings) ?? new Map<string, Promise<string>>()
+    revisions.set(settings, known)
+    const key = JSON.stringify([accountId, model ?? null])
+    const revision = known.get(key) ?? accountRevision(model, { groups: account?.groups ?? [], labels: settings.labels ? account?.labels ?? [] : [] }, settings.multiGroup)
+    known.set(key, revision)
+    return revision
+  }
+  // Providers known to answer one question per request (or an older host): their questions are asked one after the other.
+  const oneByOne = new Set<string>()
+  const askAtOnce = async (model: AiModelRef, requestId: string, input: string, planned: { id: string; description: string }[][], single: Classify): Promise<Classify> => {
+    const key = JSON.stringify(model)
+    if (planned.length < 2 || oneByOne.has(key)) return single
+    const [first, ...rest] = planned
+    const request = { ...model, requestId, input, categories: first, questions: rest.map((categories, index) => ({ id: `q${index}`, categories })) }
+    let result: AiClassificationResult & Answers
+    try { result = await api.ai.classify(request) }
+    catch (reason) {
+      if (!/unrecognized key/i.test(reason instanceof Error ? reason.message : String(reason))) throw reason
+      oneByOne.add(key)
+      return single
+    }
+    if (result.status === 'paused') return async () => result
+    const answers = new Map<string, AiClassificationResult>([[JSON.stringify(first), result]])
+    const { questions, model: answeredBy } = result
+    if (questions) rest.forEach((categories, index) => { const answer = questions[`q${index}`]; if (answer) answers.set(JSON.stringify(categories), { status: 'completed', ...answer, model: answeredBy }) })
+    else oneByOne.add(key)
+    return async categories => answers.get(JSON.stringify(categories)) ?? single(categories)
+  }
   const serialize = <T,>(work: () => Promise<T>): Promise<T> => {
     const result = mutation.then(work)
     mutation = result.then(() => {}, () => {})
@@ -129,7 +176,7 @@ export function createClassificationQueue(
     const labels = settings.enabled && settings.labels ? account?.labels ?? [] : []
     const sorts = groups.length > 0 || labels.length > 0
     const model = sorts ? await resolveClassifierModel(api, settings) : undefined
-    const revision = sorts ? await accountRevision(model, { groups, labels }, settings.multiGroup) : 'inactive'
+    const revision = sorts ? await revisionOf(accountId, model) : 'inactive'
     const key = { id: `${configurationKey}:${accountId}` }
     const current = await assignments.read(key)
     if (current.value?.configurationRevision !== revision) {
@@ -202,13 +249,17 @@ export function createClassificationQueue(
       const { contactIds, contactGroups, aiContact } = await resolveSenderInfo(sender)
       const input = buildClassificationInput(message, sender, aiContact)
       const model = config.model
-      const classify = model ? (categories: { id: string; description: string }[]) => api.ai.classify({ ...model, requestId, input, categories }) : undefined
       const keepGroups = assignment.value?.manual === true
       const keepLabels = !config.labels.length || assignment.value?.labelsManual === true
+      const automaticMail = isAutomaticMail(message, sender)
+      const keptIds = normalizeCategoryIds(assignment.value?.categoryIds, assignment.value?.categoryId)
+      const pathsOf = (ids: string[]): string[] => ids.flatMap(groupId => findGroupPath(config.groups, groupId)?.map(group => group.id) ?? [])
+      const single: Classify | undefined = model ? categories => api.ai.classify({ ...model, requestId, input, categories }) : undefined
+      const classify = model && single ? await askAtOnce(model, requestId, input, plannedQuestions(config.groups, config.labels, { sender, contactIds, contactGroups, automatic: automaticMail, groupIds: pathsOf(keptIds) }, { multiGroup: config.multiGroup, groups: !keepGroups, labels: !keepLabels }), single) : undefined
       const result = keepGroups ? null : await decideSmartGroup(config.groups, { sender, contactIds, contactGroups }, classify, { multiGroup: config.multiGroup, maxGroups: MAX_GROUPS_PER_MESSAGE })
-      const pickedIds = result?.status === 'decided' ? normalizeCategoryIds(result.categoryIds, result.categoryId) : normalizeCategoryIds(assignment.value?.categoryIds, assignment.value?.categoryId)
-      const groupIds = pickedIds.flatMap(groupId => findGroupPath(config.groups, groupId)?.map(group => group.id) ?? [])
-      const labelled = keepLabels || result?.status === 'paused' || disposed || stopped ? null : await decideLabels(config.labels, { sender, contactIds, contactGroups, automatic: isAutomaticMail(message, sender), groupIds }, classify)
+      const pickedIds = result?.status === 'decided' ? normalizeCategoryIds(result.categoryIds, result.categoryId) : keptIds
+      const groupIds = pathsOf(pickedIds)
+      const labelled = keepLabels || result?.status === 'paused' || disposed || stopped ? null : await decideLabels(config.labels, { sender, contactIds, contactGroups, automatic: automaticMail, groupIds }, classify)
       if (disposed || stopped) { await jobs.update({ id }, { status: 'cancelled' }); return }
       const pause = result?.status === 'paused' ? result : labelled?.status === 'paused' ? labelled : null
       if (pause) {
@@ -228,25 +279,31 @@ export function createClassificationQueue(
         { operation: 'upsert', dataset: 'assignments', values: { id: messageId, categoryId: assignedIds[0] ?? null, categoryIds: assignedIds.length ? assignedIds : null, confidence: decided?.confidence ?? null, source: decided ? decided.source : assignment.value?.source ?? null, bestCategoryId: decided?.best?.categoryId ?? null, bestConfidence: decided?.best?.confidence ?? null, manual: keepGroups, labelIds: labelIds.length ? labelIds : null, labelsManual: assignment.value?.labelsManual === true, contentRevision: job.contentRevision, configurationRevision: config.revision, revision: Number(assignment.value?.revision ?? 0) + 1 } },
         { operation: 'update', dataset: 'classification_jobs', key: { id }, values: { status: 'completed', requestId: null } }
       ], { expected: [{ dataset: 'classification_jobs', key: { id }, revision: currentJob.revision }, { dataset: 'assignments', key: { id: messageId }, revision: assignment.revision }, { dataset: 'assignments', key: config.key, revision: config.marker.revision }] })
-      await project(messageId)
+      await messages.update({ id: messageId }, messageCategoryProjection({ categoryIds: assignedIds, labelIds }))
+      refreshSoon()
     } catch (reason) {
       const conflict = (reason as { code?: string }).code === 'conflict'
       error = conflict ? undefined : reason instanceof Error ? reason.message : String(reason)
       if (ownsJob) await jobs.update({ id }, { status: conflict ? 'cancelled' : 'failed', error: error ?? null, requestId: null }).catch(() => {})
     } finally { requests.delete(id) }
   }
+  let waiting: DatasetRecord[] = []
   async function pump(): Promise<void> {
     if (pumping || disposed || stopped || paused) return
     pumping = true
     try {
-      const page = await jobs.query({ where: { status: 'queued' }, orderBy: [{ field: 'createdAt', direction: 'asc' }], limit: 3 })
-      for (const job of page.rows) {
-        if (active.size >= 3 || active.has(String(job.id))) continue
-        const task = run(job).finally(() => { active.delete(String(job.id)); void report(); if (!disposed && !paused && !stopped) void pump() })
-        active.set(String(job.id), task)
+      if (!waiting.length) waiting = (await jobs.query({ where: { status: 'queued' }, orderBy: [{ field: 'createdAt', direction: 'asc' }], limit: CONCURRENCY * 4 })).rows.filter(job => !active.has(String(job.id)))
+      while (active.size < CONCURRENCY && waiting.length && !disposed && !stopped && !paused) {
+        const job = waiting.shift()!, id = String(job.id)
+        if (active.has(id)) continue
+        active.set(id, run(job).finally(() => { active.delete(id); reportSoon(); if (!disposed && !paused && !stopped) void pump() }))
       }
     } catch (reason) { error = String(reason) }
-    finally { pumping = false; await report() }
+    finally {
+      if (paused || stopped || disposed) waiting = []
+      pumping = false
+      reportSoon()
+    }
   }
   const enqueue = (ids: string[], automatic = false): Promise<void> => serialize(async () => {
     if (disposed) return
@@ -540,6 +597,6 @@ export function createClassificationQueue(
       for (;;) { const page = await jobs.query({ where: { status: 'queued' }, limit: 500 }); if (!page.rows.length) break; await jobs.updateMany(page.rows.map(row => ({ key: { id: String(row.id) }, values: { status: 'cancelled' } }))) }
       await report()
     },
-    dispose: async () => { disposed = true; offGroups(); if (recoveryTimer) clearTimeout(recoveryTimer); if (timer) clearTimeout(timer); await startup; await Promise.allSettled([...requests.values()].map(requestId => api.ai.cancel(requestId))); await Promise.allSettled([...active.values(), mutation]) }
+    dispose: async () => { disposed = true; offGroups(); if (refreshTimer) clearTimeout(refreshTimer); if (reportTimer) clearTimeout(reportTimer); if (recoveryTimer) clearTimeout(recoveryTimer); if (timer) clearTimeout(timer); await startup; await Promise.allSettled([...requests.values()].map(requestId => api.ai.cancel(requestId))); await Promise.allSettled([...active.values(), mutation]) }
   }
 }

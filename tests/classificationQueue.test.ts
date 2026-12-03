@@ -211,3 +211,70 @@ it('reserves one shared rolling allowance across two queues and skips messages t
   expect(await mock.api.data.dataset('classification_jobs').count()).toBe(10)
   expect(await mock.api.data.dataset('classification_jobs').count({ messageId: ids[0] })).toBe(0)
 })
+
+describe('asking everything about a message at once', () => {
+  const child = (id: string, extra = {}) => ({ id, name: id, decision: `${id} mail`, threshold: 60, rules: [], children: [], ...extra })
+  type Request = { requestId: string; categories: { id: string }[]; questions?: { id: string; categories: { id: string }[] }[] }
+  const pick = (categories: { id: string }[], wanted: string[]) => {
+    const id = categories.find(category => wanted.includes(category.id))?.id ?? categories.at(-1)!.id
+    return { categoryId: id, confidence: 1, probabilities: Object.fromEntries(categories.map(category => [category.id, category.id === id ? 1 : 0])) }
+  }
+  async function deep(count: number) {
+    const context = await setup(count)
+    await context.groups.ready
+    await context.groups.update(config => {
+      config.labels = true
+      config.accounts.forest.groups = [child('canopy', { children: [child('canopy-birds'), child('canopy-moss')] }), child('wetland', { children: [child('wetland-reed')] })]
+      config.accounts.forest.labels = [child('reply', { decision: '', children: [child('needs'), child('waiting', { skipGroups: ['wetland'] })] }), child('priority', { decision: '', mode: 'scale', children: [child('high'), child('low')] }), child('todo', { decision: '', mode: 'many', children: [child('pay'), child('sign')] })]
+    })
+    return context
+  }
+  const wanted = ['canopy', 'canopy-moss', 'needs', 'low', 'pay', 'sign']
+  const decided = { categoryId: 'canopy-moss', labelIds: ['needs', 'low', 'pay'] }
+
+  it('sends one request per message, many at a time, and stores the same decision', async () => {
+    const { mock, queue, ids } = await deep(30)
+    let running = 0, most = 0
+    const classify = vi.fn(async (request: Request) => {
+      most = Math.max(most, ++running)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      running--
+      return { ...answer, ...pick(request.categories, wanted), ...(request.questions ? { questions: Object.fromEntries(request.questions.map(question => [question.id, pick(question.categories, wanted)])) } : {}) }
+    })
+    mock.api.ai.classify = classify as unknown as typeof mock.api.ai.classify
+    await queue.enqueue(ids)
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('classification_jobs').count({ status: 'completed' })).toBe(30), { timeout: 20000 })
+    expect(classify).toHaveBeenCalledTimes(30)
+    expect(most).toBeGreaterThan(6)
+    expect(most).toBeLessThanOrEqual(14)
+    expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject(decided)
+    expect(await mock.api.data.dataset('messages').get({ id: ids[0] })).toMatchObject({ categoryKeys: '|canopy-moss|', labelKeys: '|needs|low|pay|' })
+  }, 30000)
+
+  it.each([
+    ['an older host refuses further questions', async (request: Request) => { if (request.questions) throw new Error("Unrecognized key(s) in object: 'questions'"); return { ...answer, ...pick(request.categories, wanted) } }],
+    ['the provider answers one question per request', async (request: Request) => ({ ...answer, ...pick(request.categories, wanted) })]
+  ])('asks one after the other when %s, and does not try again', async (_name, reply) => {
+    const { mock, queue, ids } = await deep(2)
+    const classify = vi.fn(reply)
+    mock.api.ai.classify = classify as unknown as typeof mock.api.ai.classify
+    await queue.enqueue(ids.slice(0, 1))
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('classification_jobs').count({ status: 'completed' })).toBe(1))
+    expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toMatchObject(decided)
+    classify.mockClear()
+    await queue.enqueue(ids.slice(1))
+    await vi.waitFor(async () => expect(await mock.api.data.dataset('classification_jobs').count({ status: 'completed' })).toBe(2))
+    expect(classify.mock.calls.some(([request]) => request.questions)).toBe(false)
+    expect(await mock.api.data.dataset('assignments').get({ id: ids[1] })).toMatchObject(decided)
+  })
+
+  it('requeues the whole message when the provider is paused', async () => {
+    const { mock, queue, ids } = await deep(1)
+    mock.api.ai.classify = vi.fn(async (): Promise<AiClassificationResult> => ({ status: 'paused', reason: 'rate-limited', retryAt: Date.now() + 300000 }))
+    await queue.enqueue(ids)
+    await vi.waitFor(() => expect(mock.api.ai.classify).toHaveBeenCalledOnce())
+    await vi.waitFor(async () => expect((await mock.api.data.dataset('classification_jobs').query({})).rows[0]).toMatchObject({ status: 'queued', requestId: null }))
+    expect(mock.api.ai.classify).toHaveBeenCalledOnce()
+    expect(await mock.api.data.dataset('assignments').get({ id: ids[0] })).toBeFalsy()
+  })
+})

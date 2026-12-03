@@ -1,4 +1,4 @@
-import { addGroup, findGroupPath, flattenGroups, SMART_GROUP_LIMITS, type LabelSetMode, type SmartGroup, type SmartGroupRule, type SmartGroupsAccount } from './smartGroups'
+import { addGroup, findGroupPath, flattenGroups, PRESET_VERSION, SMART_GROUP_LIMITS, type LabelSetMode, type SmartGroup, type SmartGroupRule, type SmartGroupsAccount } from './smartGroups'
 
 type Translate = (key: string) => string
 interface Preset {
@@ -7,8 +7,6 @@ interface Preset {
   /** A label set: its children carry the sentences. */
   set?: true
   mode?: LabelSetMode
-  /** Offered one by one, never part of the whole set. */
-  optional?: true
   /** The Contacts group whose members always belong here, named by this catalog key. */
   contactGroup?: string
 }
@@ -22,7 +20,8 @@ const GROUPS: Preset[] = [
   p('security', 'security', 'shield', 'red', { branch: 'security', children: [
     p('security-codes', 'codes', 'key', 'muted-red'),
     p('security-logins', 'logins', 'alert-circle', 'maroon'),
-    p('security-account', 'accountChanges', 'user', 'coral')
+    p('security-account', 'accountChanges', 'user', 'coral'),
+    p('security-terms', 'terms', 'file-text', 'muted-violet')
   ] }),
   p('personal', 'personal', 'user', 'blue', { branch: 'people', children: [
     p('personal-family', 'family', 'users', 'pink', { contactGroup: 'family' }),
@@ -53,7 +52,7 @@ const GROUPS: Preset[] = [
     p('orders-deliveries', 'deliveries', 'truck', 'orange'),
     p('orders-pickup', 'pickup', 'map-pin', 'coral'),
     p('orders-returns', 'returns', 'undo', 'brown'),
-    p('orders-disputes', 'disputes', 'alert-circle', 'maroon', { optional: true })
+    p('orders-disputes', 'disputes', 'alert-circle', 'maroon')
   ] }),
   p('travel', 'travel', 'plane', 'cyan', { branch: 'life', children: [
     p('travel-flights', 'flights', 'plane', 'sky'),
@@ -135,6 +134,9 @@ const LABELS: Preset[] = [
   ] })
 ]
 
+const ids = (presets: Preset[]): string[] => presets.flatMap((preset) => [preset.id, ...ids(preset.children ?? [])])
+const PRESET_IDS = new Set(ids([...GROUPS, ...LABELS]))
+
 /** Where the mail of a group or label that left the ready-made set belongs now. */
 const SUCCESSORS: Record<string, string> = {
   receipts: 'finance-bills', 'receipts-bills': 'finance-bills', 'receipts-billing': 'finance-bills', 'receipts-purchases': 'orders-confirmations', 'receipts-subscriptions': 'finance-subscriptions',
@@ -163,13 +165,10 @@ const build = (t: Translate, preset: Preset): SmartGroup => ({
   ...(preset.skipGroups ? { skipGroups: preset.skipGroups } : {})
 })
 
-const OPTIONAL = new Set(GROUPS.flatMap((group) => group.children ?? []).filter((child) => child.optional).map((child) => child.id))
-const withoutOptional = (group: SmartGroup): SmartGroup => ({ ...group, children: group.children.filter((child) => !OPTIONAL.has(child.id)) })
-
 /** Every ready-made group; names and sorting sentences come from the active catalog. */
 export const groupPresets = (t: Translate): SmartGroup[] => GROUPS.map((preset) => build(t, preset))
 /** The groups an account without any starts with. */
-export const starterGroups = (t: Translate): SmartGroup[] => groupPresets(t).map(withoutOptional)
+export const starterGroups = (t: Translate): SmartGroup[] => groupPresets(t)
 /** The ready-made label sets, all of which an account starts with. */
 export const starterLabels = (t: Translate): SmartGroup[] => LABELS.map((preset) => build(t, preset))
 
@@ -183,7 +182,7 @@ export function existingPreset(groups: SmartGroup[], preset: SmartGroup, parent?
 
 /** Adds a preset: the whole group with its missing subgroups, or only the named subgroup (creating its group when needed). */
 export function addPreset(groups: SmartGroup[], preset: SmartGroup, childId?: string): SmartGroup[] {
-  const wanted = childId ? preset.children.filter((child) => child.id === childId) : withoutOptional(preset).children
+  const wanted = childId ? preset.children.filter((child) => child.id === childId) : preset.children
   const parent = existingPreset(groups, preset)
   if (!parent) return [...groups, { ...preset, children: wanted.filter((child) => !existingPreset(groups, child)) }]
   const missing = wanted.filter((child) => !existingPreset(groups, child, parent))
@@ -195,17 +194,17 @@ export function addPreset(groups: SmartGroup[], preset: SmartGroup, childId?: st
 /** Whether anything of a preset is still missing. */
 export function presetMissing(groups: SmartGroup[], preset: SmartGroup): boolean {
   const parent = existingPreset(groups, preset)
-  return !parent || withoutOptional(preset).children.some((child) => !existingPreset(groups, child, parent))
+  return !parent || preset.children.some((child) => !existingPreset(groups, child, parent))
 }
 
-/** Whether an account still uses groups or labels that the ready-made set replaced. */
-export const usesOlderSet = (account: SmartGroupsAccount): boolean =>
-  flat([...account.groups, ...account.labels ?? []]).some((group) => Object.hasOwn(SUCCESSORS, group.id)) || account.groups.some((group) => !group.branch && GROUPS.some((preset) => preset.id === group.id && preset.branch))
+/** Whether an account uses groups or labels of an older ready-made set. */
+export const usesOlderSet = (account: SmartGroupsAccount): boolean => (account.preset ?? 0) < PRESET_VERSION
+  && flat([...account.groups, ...account.labels ?? []]).some((group) => Object.hasOwn(SUCCESSORS, group.id) || PRESET_IDS.has(group.id))
 
 const ruleKey = (rule: SmartGroupRule): string => JSON.stringify(rule)
 
 /** Carries sender rules and own groups of `previous` over into the ready-made `next` tree and notes where retired ids went. */
-function replaceTree(previous: SmartGroup[], next: SmartGroup[], optional: SmartGroup[], maxDepth: number, heirs: Map<string, string>): SmartGroup[] {
+function replaceTree(previous: SmartGroup[], next: SmartGroup[], maxDepth: number, heirs: Map<string, string>): SmartGroup[] {
   let result = next
   const place = (group: SmartGroup, parentId: string | null): void => {
     const own = !findGroupPath(next, group.id) && !Object.hasOwn(SUCCESSORS, group.id)
@@ -218,10 +217,6 @@ function replaceTree(previous: SmartGroup[], next: SmartGroup[], optional: Smart
     }
     const target = Object.hasOwn(SUCCESSORS, group.id) ? SUCCESSORS[group.id] : group.id
     if (target !== group.id) {
-      if (target && !findGroupPath(result, target)) {
-        const extra = flattenGroups(optional).find((entry) => entry.group.id === target)
-        if (extra?.parentId) result = addGroup(result, extra.parentId, extra.group)
-      }
       if (target && findGroupPath(result, target)) heirs.set(group.id, target)
     }
     if (target && group.rules.length) {
@@ -241,8 +236,8 @@ function replaceTree(previous: SmartGroup[], next: SmartGroup[], optional: Smart
  * name the group or label that takes over the messages of each retired one.
  */
 export function readyMadeAccount(account: SmartGroupsAccount, t: Translate): { account: SmartGroupsAccount; heirs: Map<string, string> } {
-  const heirs = new Map<string, string>(), presets = groupPresets(t)
-  const groups = replaceTree(account.groups, starterGroups(t), presets, SMART_GROUP_LIMITS.depth, heirs)
-  const labels = account.labels ? replaceTree(account.labels, starterLabels(t), [], SMART_GROUP_LIMITS.labelDepth, heirs) : undefined
-  return { account: { groups, ...(labels ? { labels } : {}) }, heirs }
+  const heirs = new Map<string, string>()
+  const groups = replaceTree(account.groups, starterGroups(t), SMART_GROUP_LIMITS.depth, heirs)
+  const labels = account.labels ? replaceTree(account.labels, starterLabels(t), SMART_GROUP_LIMITS.labelDepth, heirs) : undefined
+  return { account: { groups, ...(labels ? { labels } : {}), preset: PRESET_VERSION }, heirs }
 }

@@ -6,7 +6,7 @@ import config from '../config.json'
 import { createClassificationQueue } from '../src/classificationQueue'
 import { emailStoreContext, mergeFolder } from '../src/backend/cache'
 import {
-  addGroup, adoptAccountKeys, canMoveInto, decideLabels, labelChoices, labelQuery, moveGroupBeside, moveGroupInto, chipRule, createSmartGroupsStore, currentGroupFilter, fillStarters, ruleChip, decideSmartGroup, findGroupPath, groupFilter, migrateLegacyGrouping, moveGroup, normalizeSmartGroups, removeGroup, SMART_GROUPS_FILE,
+  addGroup, adoptAccountKeys, canMoveInto, decideLabels, labelChoices, labelQuery, moveGroupBeside, moveGroupInto, chipRule, createSmartGroupsStore, currentGroupFilter, fillStarters, ruleChip, decideSmartGroup, findGroupPath, groupFilter, migrateLegacyGrouping, moveGroup, normalizeSmartGroups, PRESET_VERSION, removeGroup, SMART_GROUPS_FILE,
   type SmartGroup, type SmartGroupClassifier, type SmartGroupsConfig
 } from '../src/smartGroups'
 
@@ -160,7 +160,7 @@ describe('smart group configuration', () => {
     expect(groups[1]).toMatchObject({ threshold: 100, rules: [{ kind: 'domain', value: 'kin.example' }] })
     const starters = normalizeSmartGroups({ enabled: true, accounts: { emptied: { groups: [] } } })
     expect(fillStarters(starters, [{ id: 'emptied' }, { id: 'fresh' }], () => [group('receipts', 60)])).toBe(true)
-    expect(starters.accounts).toEqual({ emptied: { groups: [] }, fresh: { groups: [group('receipts', 60)] } })
+    expect(starters.accounts).toEqual({ emptied: { groups: [] }, fresh: { groups: [group('receipts', 60)], preset: PRESET_VERSION } })
     expect(fillStarters(normalizeSmartGroups({ enabled: false }), [{ id: 'fresh' }], () => [group('receipts', 60)])).toBe(false)
     expect(chipRule('Aunt@Kin.Example')).toEqual({ kind: 'address', value: 'aunt@kin.example' })
     expect(chipRule('@kin.example')).toEqual({ kind: 'domain', value: 'kin.example' })

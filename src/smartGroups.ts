@@ -37,7 +37,8 @@ export interface SmartGroup {
   skipGroups?: string[]
 }
 /** `groups` say what a message is about; `labels` say what it needs. A label with children is a set (see `mode`). */
-export interface SmartGroupsAccount { groups: SmartGroup[]; labels?: SmartGroup[] }
+/** `preset` is the version of the ready-made set the account last took over. */
+export interface SmartGroupsAccount { groups: SmartGroup[]; labels?: SmartGroup[]; preset?: number }
 export interface SmartGroupsConfig { version: 1; enabled: boolean; multiGroup: boolean; labels: boolean; provider: AiModelRef | null; dailyLimit: number; accounts: Record<string, SmartGroupsAccount> }
 export interface SmartGroupEntry { group: SmartGroup; depth: number; path: string[]; parentId: string | null }
 export type SmartGroupOutcome = { status: 'decided'; categoryId: string | null; categoryIds?: string[]; confidence: number | null; source: 'rule' | 'ai' | null; /** An ungrouped result's most likely top-level group below its threshold, for threshold tuning. */ best?: { categoryId: string; confidence: number } }
@@ -49,6 +50,8 @@ export const SMART_GROUPS_FILE = 'smart-groups.json'
 export const NO_GROUP = 'uncategorized'
 export const SMART_GROUP_LIMITS = { depth: 3, labelDepth: 2, siblings: 254, groups: 500, rules: 50, name: 80, decision: 2000, value: 320 } as const
 export const DEFAULT_THRESHOLD = 60
+/** Raised whenever the ready-made set changes; accounts that use an older one are offered the switch. */
+export const PRESET_VERSION = 2
 
 const ICON_NAME = /^[^/\\.][^/\\]{0,80}$/
 const text = (value: unknown, max: number): string => typeof value === 'string' ? value.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max) : ''
@@ -112,7 +115,8 @@ function normalizeGroups(value: unknown, depth: number, seen: Set<string>, budge
 export function normalizeAccount(value: unknown): SmartGroupsAccount {
   const raw = record(value), seen = new Set<string>(), budget = { left: SMART_GROUP_LIMITS.groups }
   const groups = normalizeGroups(raw.groups, 0, seen, budget)
-  return { groups, ...(Array.isArray(raw.labels) ? { labels: normalizeGroups(raw.labels, 0, seen, budget, SMART_GROUP_LIMITS.labelDepth) } : {}) }
+  const preset = Number(raw.preset)
+  return { groups, ...(Number.isInteger(preset) && preset > 0 ? { preset } : {}), ...(Array.isArray(raw.labels) ? { labels: normalizeGroups(raw.labels, 0, seen, budget, SMART_GROUP_LIMITS.labelDepth) } : {}) }
 }
 
 function normalizeProvider(value: unknown): AiModelRef | null {
@@ -143,7 +147,7 @@ export function fillStarters(config: SmartGroupsConfig, accounts: { id: string }
   for (const account of accounts) {
     if (!config.accounts[account.id]) {
       const groups = starters()
-      if (groups.length) { config.accounts[account.id] = normalizeAccount({ groups }); changed = true }
+      if (groups.length) { config.accounts[account.id] = normalizeAccount({ groups, preset: PRESET_VERSION }); changed = true }
     }
     const entry = config.accounts[account.id]
     if (!config.labels || !entry || entry.labels) continue
@@ -345,29 +349,44 @@ const ROUTE_SECOND = 0.2
 type Asked = { status: 'asked'; scored: Scored[]; none: number } | Paused
 interface Candidate { group: SmartGroup; description: string }
 
+export type Categories = { id: string; description: string }[]
+
+const NONE_OF_GROUPS = 'None of these groups fits this message.'
+const NONE_OF_LABELS = 'None of these applies to this message.'
+const candidatesOf = (groups: SmartGroup[]): Candidate[] => groups.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
+const categoriesOf = (candidates: Candidate[]): Categories => candidates.map(({ group, description }) => ({ id: group.id, description }))
+const withNone = (candidates: Candidate[], none: string): Categories => [...categoriesOf(candidates), { id: NO_GROUP, description: none }]
+const subgroupNone = (parent: SmartGroup): string => `None of these subgroups fits; the message stays in ${parent.name}.`
+const labelNone = (label: SmartGroup): string => `${label.name} does not apply to this message.`
+
 async function ask(candidates: Candidate[], none: string, classify: SmartGroupClassifier): Promise<Asked> {
-  const result = await classify([...candidates.map(({ group, description }) => ({ id: group.id, description })), { id: NO_GROUP, description: none }])
+  const result = await classify(withNone(candidates, none))
   if (result.status === 'paused') return result
   return { status: 'asked', scored: candidates.map(({ group }) => ({ group, probability: Number(result.probabilities[group.id] ?? 0) })), none: Number(result.probabilities[NO_GROUP] ?? 0) }
 }
 
-/** Compares the top-level groups. Many groups are asked in two steps: first the branch, then the groups of the likeliest branch (of two while the first answer is unsure). */
-async function askTopLevel(groups: SmartGroup[], classify: SmartGroupClassifier): Promise<Asked | undefined> {
-  const none = 'None of these groups fits this message.'
-  const candidates = groups.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
-  if (!candidates.length) return undefined
+/** How the top-level groups are compared: in one question, or (many groups) first the branch and then the groups of it. */
+function topLevelPlan(groups: SmartGroup[]): { candidates: Candidate[]; branches?: Map<string, Candidate[]>; router?: Categories } {
+  const candidates = candidatesOf(groups)
   const branches = new Map<string, Candidate[]>()
   for (const candidate of candidates) {
     const key = candidate.group.branch ? `branch:${candidate.group.branch}` : candidate.group.id
     branches.set(key, [...branches.get(key) ?? [], candidate])
   }
-  if (candidates.length <= ROUTE_ABOVE || branches.size < 2 || branches.size === candidates.length) return ask(candidates, none, classify)
-
+  if (candidates.length <= ROUTE_ABOVE || branches.size < 2 || branches.size === candidates.length) return { candidates }
   const size = Math.floor(3800 / Math.max(...[...branches.values()].map((members) => members.length)))
-  const result = await classify([
+  return { candidates, branches, router: [
     ...[...branches].map(([id, members]) => ({ id, description: members.map(({ description }) => description.slice(0, size - 2)).join('; ') })),
-    { id: NO_GROUP, description: none }
-  ])
+    { id: NO_GROUP, description: NONE_OF_GROUPS }
+  ] }
+}
+
+/** Compares the top-level groups; of a branched tree the likeliest branch is compared, or two while the first answer is unsure. */
+async function askTopLevel(groups: SmartGroup[], classify: SmartGroupClassifier): Promise<Asked | undefined> {
+  const { candidates, branches, router } = topLevelPlan(groups)
+  if (!candidates.length) return undefined
+  if (!branches || !router) return ask(candidates, NONE_OF_GROUPS, classify)
+  const result = await classify(router)
   if (result.status === 'paused') return result
   const ranked = [...branches].map(([id, members]) => ({ members, probability: Number(result.probabilities[id] ?? 0) })).sort((a, b) => b.probability - a.probability)
   const none0 = Number(result.probabilities[NO_GROUP] ?? 0)
@@ -384,7 +403,7 @@ async function askTopLevel(groups: SmartGroup[], classify: SmartGroupClassifier)
       if (explored.length === 1) noneTotal = none0
       continue
     }
-    const inner = await ask(branch.members, none, classify)
+    const inner = await ask(branch.members, NONE_OF_GROUPS, classify)
     if (inner.status === 'paused') return inner
     scored.push(...inner.scored.map((entry) => ({ group: entry.group, probability: entry.probability * weight })))
     noneTotal += inner.none * weight
@@ -400,9 +419,9 @@ async function refineMatch(initial: GroupMatch, depth: number, message: SmartGro
     const ruled = ruledGroup(level, message)
     if (ruled) next = { group: ruled, confidence: 1, source: 'rule' }
     else if (classify) {
-      const candidates = level.map((group) => ({ group, description: groupAiDescription(group) })).filter((entry) => Boolean(entry.description))
+      const candidates = candidatesOf(level)
       if (candidates.length) {
-        const asked = await ask(candidates, `None of these subgroups fits; the message stays in ${chosen.group.name}.`, classify)
+        const asked = await ask(candidates, subgroupNone(chosen.group), classify)
         if (asked.status === 'paused') return asked
         for (const { group, probability } of asked.scored) {
           if (probability >= group.threshold / 100 && (!next || probability > next.confidence)) next = { group, confidence: probability, source: 'ai' }
@@ -494,6 +513,10 @@ export async function decideSmartGroup(
 /** The labels a message can carry: a set's children, and every label that stands alone. */
 export const assignableLabels = (labels: SmartGroup[]): SmartGroup[] => labels.flatMap((label) => label.children.length ? label.children : [label])
 
+/** The labels of a set the message can have at all. */
+const possibleLabels = (entry: SmartGroup, message: SmartGroupMessage): SmartGroup[] => (entry.children.length ? entry.children : [entry])
+  .filter((label) => !(label.skipAutomatic && message.automatic) && !label.skipGroups?.some((id) => message.groupIds?.includes(id)))
+
 /** In a set that allows several labels, a label this likely beside a likelier one is asked about on its own. */
 const MANY_CANDIDATE = 0.1
 
@@ -509,17 +532,16 @@ export async function decideLabels(
   classify?: SmartGroupClassifier
 ): Promise<{ status: 'decided'; labelIds: string[] } | Paused> {
   const labelIds: string[] = []
-  const allowed = (label: SmartGroup): boolean => !(label.skipAutomatic && message.automatic) && !label.skipGroups?.some((id) => message.groupIds?.includes(id))
   for (const entry of labels) {
-    const set = (entry.children.length ? entry.children : [entry]).filter(allowed)
+    const set = possibleLabels(entry, message)
     const exactlyOne = entry.mode === 'always' || entry.mode === 'scale'
     const ruled = set.filter((label) => label.rules.some((rule) => ruleMatches(rule, message)))
     if (ruled.length) { labelIds.push(...(exactlyOne ? ruled.slice(0, 1) : ruled).map((label) => label.id)); continue }
-    const eligible = classify ? set.map((group) => ({ group, description: groupAiDescription(group) })).filter((item) => Boolean(item.description)) : []
+    const eligible = classify ? candidatesOf(set) : []
     if (!classify || !eligible.length) continue
     if (exactlyOne) {
       if (eligible.length === 1) { labelIds.push(eligible[0].group.id); continue }
-      const result = await classify(eligible.map(({ group, description }) => ({ id: group.id, description })))
+      const result = await classify(categoriesOf(eligible))
       if (result.status === 'paused') return result
       const scored = eligible.map(({ group }) => ({ group, probability: Number(result.probabilities[group.id] ?? 0) }))
       const half = scored.reduce((sum, item) => sum + item.probability, 0) / 2
@@ -528,7 +550,7 @@ export async function decideLabels(
       if (pick) labelIds.push(pick.group.id)
       continue
     }
-    const asked = await ask(eligible, 'None of these applies to this message.', classify)
+    const asked = await ask(eligible, NONE_OF_LABELS, classify)
     if (asked.status === 'paused') return asked
     const scored = asked.scored.sort((a, b) => b.probability - a.probability)
     const top = scored[0].probability >= scored[0].group.threshold / 100 ? scored[0] : undefined
@@ -540,12 +562,60 @@ export async function decideLabels(
     if (top) labelIds.push(top.group.id)
     for (const { group, probability } of scored) {
       if (group === top?.group || probability < MANY_CANDIDATE || !top && asked.none >= 0.6) continue
-      const single = await ask([eligible.find((item) => item.group === group)!], `${group.name} does not apply to this message.`, classify)
+      const single = await ask([eligible.find((item) => item.group === group)!], labelNone(group), classify)
       if (single.status === 'paused') return single
       if (single.scored[0].probability >= group.threshold / 100) labelIds.push(group.id)
     }
   }
   return { status: 'decided', labelIds: normalizeLabelIds(labelIds) }
+}
+
+const PLAN_LIMIT = 200
+
+/**
+ * Every question the decisions about one message may ask, so a provider that answers several at once needs one request. It is a
+ * superset: the decisions read what they need from the answers, and ask on their own whatever is missing.
+ */
+export function plannedQuestions(groups: SmartGroup[], labels: SmartGroup[], message: SmartGroupMessage, options: { multiGroup?: boolean; groups?: boolean; labels?: boolean } = {}): Categories[] {
+  const questions = new Map<string, Categories>()
+  const add = (categories: Categories): void => { if (categories.length > 1 && questions.size < PLAN_LIMIT) questions.set(JSON.stringify(categories), categories) }
+  const addSubgroups = (parent: SmartGroup, depth: number): void => {
+    if (!parent.children.length || depth >= SMART_GROUP_LIMITS.depth) return
+    const ruled = ruledGroup(parent.children, message)
+    if (ruled) { addSubgroups(ruled, (findGroupPath(parent.children, ruled.id)?.length ?? 1) + depth); return }
+    const candidates = candidatesOf(parent.children)
+    if (candidates.length) add(withNone(candidates, subgroupNone(parent)))
+    for (const { group } of candidates) addSubgroups(group, depth + 1)
+  }
+  if (options.groups !== false) {
+    const ruledTop = options.multiGroup ? groups.flatMap((group) => ruledGroup([group], message) ? [group] : []) : []
+    const ruled = options.multiGroup ? undefined : ruledGroup(groups, message)
+    for (const group of ruled ? [ruled] : ruledTop.map((top) => ruledGroup([top], message)!)) addSubgroups(group, findGroupPath(groups, group.id)!.length)
+    if (!ruled) {
+      const { candidates, branches, router } = topLevelPlan(groups.filter((group) => !ruledTop.includes(group)))
+      if (router && branches) {
+        add(router)
+        for (const members of branches.values()) if (members.length > 1) add(withNone(members, NONE_OF_GROUPS))
+      } else if (candidates.length) add(withNone(candidates, NONE_OF_GROUPS))
+      for (const { group } of candidates) addSubgroups(group, 1)
+    }
+  }
+  if (options.labels !== false) {
+    // Which labels are possible depends on the group, which is still open: every group a label is kept out of gets its own variant.
+    const skipped = options.groups === false ? [] : [...new Set(labels.flatMap((entry) => [entry, ...entry.children]).flatMap((label) => label.skipGroups ?? []))]
+    for (const groupIds of options.groups === false ? [message.groupIds ?? []] : [[], ...skipped.map((id) => [id])]) {
+      for (const entry of labels) {
+        const set = possibleLabels(entry, { ...message, groupIds })
+        if (set.some((label) => label.rules.some((rule) => ruleMatches(rule, message)))) continue
+        const candidates = candidatesOf(set)
+        if (!candidates.length) continue
+        if (entry.mode === 'always' || entry.mode === 'scale') { add(categoriesOf(candidates)); continue }
+        add(withNone(candidates, NONE_OF_LABELS))
+        if (entry.mode === 'many') for (const candidate of candidates) add(withNone([candidate], labelNone(candidate.group)))
+      }
+    }
+  }
+  return [...questions.values()]
 }
 
 /** Strips purely visual properties (`icon`, `color`) so cosmetic tweaks never invalidate classification revisions. */

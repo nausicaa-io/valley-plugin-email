@@ -162,8 +162,9 @@ const GroupOptions: React.FC<{ close(): void }> = ({ close }) => {
       ).then((entries) => { if (active) setCounts(Object.fromEntries(entries)) }, () => {})
     }
     load()
-    const off = messages.subscribe(load)
-    return () => { active = false; off() }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const off = messages.subscribe(() => { timer ??= setTimeout(() => { timer = undefined; load() }, 300) })
+    return () => { active = false; if (timer) clearTimeout(timer); off() }
   }, [accountKey, config.accounts])
   if (!accounts.length) return null
   return <>
