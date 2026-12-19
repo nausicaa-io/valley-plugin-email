@@ -88,7 +88,7 @@ const CSS = `
 .email-swipe-tray.trailing { right:0; }
 .email-swipe-row[data-side="leading"] .email-swipe-tray.leading,.email-swipe-row[data-side="trailing"] .email-swipe-tray.trailing { width:116px; visibility:visible; pointer-events:auto; }
 .email-swipe-tray button { flex:0 0 58px; width:58px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; border:0; padding:3px; background:none; color:white; cursor:pointer; font:inherit; font-size:.59375rem; }
-.email-swipe-tray button.email-swipe-read { background:var(--accent-color); }
+.email-swipe-tray button.email-swipe-read { background:var(--accent-color); color:var(--accent-button-text, #fff); }
 .email-swipe-tray button.email-swipe-archive { background:#6b7280; }
 .email-swipe-tray button.email-swipe-flag { background:#94601c; }
 .email-swipe-tray button.danger { background:#ad3645; }
@@ -174,7 +174,7 @@ button.email-person { border:0; padding:0; background:none; text-align:left; cur
 .email-btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:6px 12px; font:inherit; font-size:.75rem; font-weight:550; cursor:pointer; border-radius:6px; border:1px solid var(--border-light); background:var(--container-color-light); color:var(--text-color); }
 .email-btn svg { width:15px; height:15px; }
 .email-btn:hover:not(:disabled) { background:var(--hover-bg); }
-.email-btn.primary { background:var(--accent-color); color:white; border-color:var(--accent-color); }
+.email-btn.primary { background:var(--accent-color); color:var(--accent-button-text, #fff); border-color:var(--accent-color); }
 .email-btn:disabled { opacity:.4; cursor:default; }
 .email-form { flex:1; min-height:0; overflow:auto; padding:16px 20px; display:flex; flex-direction:column; gap:0; }
 .email-compose-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
