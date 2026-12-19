@@ -1,0 +1,116 @@
+{
+  "realm": "preview",
+  "viewport": {
+    "width": 1600,
+    "height": 1000,
+    "deviceScaleFactor": 1
+  },
+  "themes": [
+    "dark",
+    "light"
+  ],
+  "shots": [
+    {
+      "name": "inbox",
+      "alt": "The inbox in the left sidebar with contact pictures, groups and labels, and a message with a chart, a table and an attachment open beside it",
+      "steps": [
+        "key:Escape",
+        "key:Escape",
+        "side:email",
+        "close:left",
+        "drag:.sidebar-resizer|440",
+        "click:email|.email-message-subject|Kiosk pilot|left_sidebar",
+        "wait:3000",
+        "tryclick:email|.email-notice-btn|Dismiss|left_sidebar",
+        "tryclick:email|.email-notice-btn|Dismiss|main_workspace",
+        "tryclick:email|.email-list-status||left_sidebar",
+        "wait:1200",
+        "eval:document.activeElement?.blur?.(),true"
+      ]
+    },
+    {
+      "name": "groups",
+      "alt": "The mailbox picker with folders and smart groups and their counts, Work opened to its subgroups, beside a licence renewal labelled To pay and Expires soon",
+      "steps": [
+        "key:Escape",
+        "key:Escape",
+        "side:email",
+        "close:left",
+        "drag:.sidebar-resizer|440",
+        "click:email|.email-message-subject|Your font licence|left_sidebar",
+        "wait:2500",
+        "tryclick:email|.email-notice-btn|Dismiss|left_sidebar",
+        "tryclick:email|.email-notice-btn|Dismiss|main_workspace",
+        "click:email|.email-folder-trigger,button|Inbox|left_sidebar",
+        "wait:1200",
+        "tryclick:email|.email-tree-fold[aria-label=\"Show subgroups of Work\"]||left_sidebar",
+        "wait:800"
+      ]
+    },
+    {
+      "name": "compose",
+      "alt": "A reply being written in a tab, with the sender's address, the recipient as a contact chip and the quoted message below",
+      "steps": [
+        "key:Escape",
+        "key:Escape",
+        "side:email",
+        "close:left",
+        "drag:.sidebar-resizer|440",
+        "click:email|.email-message-subject|Festival poster|left_sidebar",
+        "wait:2000",
+        "click:email|button[aria-label=Reply]||main_workspace",
+        "wait:1200",
+        "eval:(()=>{const b=[...document.querySelectorAll('[role=dialog] button,[role=alertdialog] button')].find(b=>b.textContent.trim()==='Discard');if(b)b.click();return true})()",
+        "wait:2500",
+        "peval:email|(()=>{const t=document.querySelector('textarea.email-compose-body');if(!t)return null;const i=t.value.indexOf('Kofi Mensah <');const s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;s.call(t,'Hi Kofi,\\n\\nTuesday at 10 works for us. I will bring the printed proofs and the two colour variants, so we can decide on the paper together.\\n\\nSee you then,\\nLinden Court Studio\\n\\n'+(i>=0?t.value.slice(i):t.value));t.dispatchEvent(new Event('input',{bubbles:true}));return 'ok'})()|main_workspace",
+        "wait:800",
+        "tryclick:email|.email-notice-btn|Dismiss|left_sidebar",
+        "tryclick:email|.email-notice-btn|Dismiss|main_workspace",
+        "tryclick:email|.email-list-status||left_sidebar",
+        "wait:800",
+        "eval:document.activeElement?.blur?.(),true"
+      ]
+    },
+    {
+      "name": "codeblock",
+      "alt": "A meeting note with two email code blocks, one listing mail from a client's domain and one listing unread mail",
+      "steps": [
+        "key:Escape",
+        "key:Escape",
+        "side:email",
+        "close:left",
+        "drag:.sidebar-resizer|440",
+        "cmd:file:open|{\"path\":\"Meetings/Harbor pilot follow-up.md\"}",
+        "wait:2500",
+        "hclick:button[aria-label=\"View mode\"]|",
+        "wait:400",
+        "hclick:.ctx-menu-copy|Reading",
+        "wait:2500",
+        "tryclick:email|.email-notice-btn|Dismiss|left_sidebar",
+        "tryclick:email|.email-list-status||left_sidebar",
+        "eval:document.activeElement?.blur?.(),true",
+        "wait:800"
+      ]
+    },
+    {
+      "name": "grouping",
+      "alt": "The Grouping settings with smart groups switched on, the AI provider choice and the group tree with Work opened",
+      "steps": [
+        "key:Escape",
+        "key:Escape",
+        "side:email",
+        "close:left",
+        "drag:.sidebar-resizer|440",
+        "click:email|.email-message-subject|Kiosk pilot|left_sidebar",
+        "wait:2000",
+        "tryclick:email|.email-notice-btn|Dismiss|left_sidebar",
+        "tryclick:email|.email-notice-btn|Dismiss|main_workspace",
+        "tryclick:email|.email-list-status||left_sidebar",
+        "trycmd:settings:open|{\"pageId\":\"plugin:email#grouping\"}",
+        "wait:5000",
+        "aeval:(()=>{const h=[...document.querySelectorAll('div,span')].find(e=>e.childElementCount===0&&e.textContent.trim()==='Allow multiple groups');if(!h)return null;h.scrollIntoView({block:'start'});const t=[...document.querySelectorAll('.email-group-title')].find(e=>e.textContent.trim()==='Work');if(!t)return null;const f=t.parentElement.parentElement.parentElement.querySelector('.email-tree-fold');if(f&&f.getAttribute('aria-expanded')==='false')f.click();return true})()",
+        "wait:1000"
+      ]
+    }
+  ]
+}
