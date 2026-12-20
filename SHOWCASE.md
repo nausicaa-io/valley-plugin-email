@@ -1,5 +1,7 @@
 # Email
 
+## All your mail in Valley
+
 Read, sort and write email next to your notes: your mailbox in the sidebar, messages and replies in tabs, smart groups and labels, and lists of mail inside any note.
 
 ![The inbox in the left sidebar with contact pictures, groups and labels, and a message with a chart, a table and an attachment open beside it](gallery/dark/inbox.png)
